@@ -295,6 +295,7 @@ For each place:
 ${Object.entries(CATEGORIES).map(([k, c]) => `  ${k}: ${c.hint}`).join("\n")}
   Pick the most specific one: a brutalist church is architecture, a ceramics shop is souvenirs, a café is coffee.
 - description: one short sentence in Russian on why it is worth going or what to try, based only on the content. Empty string if nothing useful.
+- lat, lon: only if the content gives exact coordinates for this place (a file with coordinates, JSON-LD geo); otherwise 0.
 - hours: opening hours, or for markets and events the dates of this season, if the user message or content states them (e.g. "до 21:00", "15.11–23.12, 10:00–21:00"). Empty if not stated.
 Include only places the content recommends or presents as worth visiting. Skip places it advises against
 (e.g. "skip the New York Cafe, go to Párisi Udvar instead" → only Párisi Udvar) and places mentioned only as background.
@@ -326,6 +327,8 @@ const RESPONSE_SCHEMA = {
           photo_ids: { type: "ARRAY", items: { type: "STRING" } },
           detail_link: { type: "STRING" },
           hours: { type: "STRING" },
+          lat: { type: "NUMBER" },
+          lon: { type: "NUMBER" },
           category: { type: "STRING", enum: Object.keys(CATEGORIES) },
           description: { type: "STRING" },
         },
@@ -335,6 +338,11 @@ const RESPONSE_SCHEMA = {
   },
   required: ["places"],
 };
+
+function coords(lat: unknown, lon: unknown): { lat?: number; lon?: number } {
+  const a = Number(lat), b = Number(lon);
+  return Number.isFinite(a) && Number.isFinite(b) && (a !== 0 || b !== 0) && Math.abs(a) <= 90 && Math.abs(b) <= 180 ? { lat: a, lon: b } : {};
+}
 
 export function parsePlacesJson(raw: string): PlaceDraft[] {
   const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "");
@@ -361,6 +369,7 @@ export function parsePlacesJson(raw: string): PlaceDraft[] {
       photo_ids: Array.isArray(p.photo_ids) ? p.photo_ids.filter((x: unknown) => typeof x === "string").slice(0, 3) : [],
       detail_link: clean(p.detail_link),
       hours: clean(p.hours),
+      ...coords(p.lat, p.lon),
       category: normCategory(p.category),
       description: clean(p.description),
     }));

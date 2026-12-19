@@ -9,6 +9,7 @@ import {
 } from "../_shared/extract.ts";
 import { collectAlbum, downloadImage, imageOf, type ImageRef } from "../_shared/images.ts";
 import { enrichPlaces, reclassify, type RecatChange } from "../_shared/enrich.ts";
+import { categorize, docOf, downloadDoc, parseGeoJson, type DocRef } from "../_shared/files.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
@@ -110,20 +111,27 @@ function collectUrls(msg: any, text: string): string[] {
   return [...new Set(urls)].slice(0, 5);
 }
 
-async function processMessage(msg: any, text: string, statusMessageId: number, imageRefs: ImageRef[] = []) {
+async function processMessage(msg: any, text: string, statusMessageId: number, imageRefs: ImageRef[] = [], doc: DocRef | null = null) {
   const chatId = msg.chat.id;
   const urls = collectUrls(msg, text);
-  const [sources, images] = await Promise.all([
+  const [sources, images, docText] = await Promise.all([
     Promise.all(urls.map(fetchSource)),
     Promise.all(imageRefs.slice(0, 10).map((r) => downloadImage(r).catch(() => null))),
+    doc ? downloadDoc(doc).catch(() => null) : Promise.resolve(null),
   ]);
   const imgs = images.filter((i): i is ImageInput => i !== null);
   const notes = sources.filter((s) => s.note).map((s) => `• ${escapeHtml(s.url)}: ${s.note}`);
   if (imgs.length < imageRefs.length) notes.push(`• не удалось загрузить картинок: ${imageRefs.length - imgs.length}`);
+  if (doc && !docText) notes.push(`• не удалось прочитать файл ${escapeHtml(doc.name)}`);
+
+  // GeoJSON (например, экспорт сохранённых мест Google Maps): точки уже есть, модель только раскладывает по категориям.
+  const geo = docText ? parseGeoJson(docText) : null;
+  if (geo && geo.total > geo.places.length) notes.push(`• в файле ${geo.total} мест, взяла первые ${geo.places.length}`);
+  if (docText && !geo) sources.push({ url: `файл ${doc!.name}`, text: docText.slice(0, 60_000), ok: true, images: [], links: [] });
 
   let places: PlaceDraft[];
   try {
-    places = await extractPlaces(text, sources, imgs);
+    places = geo ? await categorize(geo.places) : await extractPlaces(text, sources, imgs);
   } catch (e) {
     console.error(e);
     await tg("editMessageText", {
@@ -157,10 +165,10 @@ async function processMessage(msg: any, text: string, statusMessageId: number, i
   });
 
   const existing = await loadExisting();
-  const sourceUrl = sources.find((s) => !s.text.startsWith("[IMG 1: picture linked"))?.url ?? null;
+  const sourceUrl = sources.find((s) => s.url.startsWith("http") && !s.text.startsWith("[IMG 1: picture linked"))?.url ?? null;
   // Сообщение написано самим пользователем (без страниц, только текст, скриншот или ссылка на картинку):
   // его данные заменяют старые у уже сохранённого места.
-  const fromUser = imgs.length === 0 && !sources.some((s) => s.ok && s.text && !s.text.startsWith("[IMG 1: picture linked"));
+  const fromUser = !doc && imgs.length === 0 && !sources.some((s) => s.ok && s.text && !s.text.startsWith("[IMG 1: picture linked"));
   const geocoded = await mapLimit(places, 4, geocode);
   const items: PlaceDraft[] = geocoded.map((g) => {
     const dup = findDuplicate(g, existing);
@@ -422,9 +430,15 @@ async function handleMessage(msg: any) {
 
   const body = command === "/add" ? text.replace(/^\/add(@\S+)?\s*/i, "") : text;
   const image = imageOf(msg);
-  // В группе разбираем только ссылки и /add (в том числе подпись /add к фото), чтобы не трогать обычную переписку и фото.
-  if (!isPrivate && command !== "/add" && (image || collectUrls(msg, body).length === 0)) return;
-  if (!image && !body.trim() && collectUrls(msg, body).length === 0) return;
+  const doc = image ? null : docOf(msg);
+  // В группе разбираем только ссылки и /add (в том числе подпись /add к фото или файлу), чтобы не трогать обычную переписку.
+  if (!isPrivate && command !== "/add" && (image || doc || collectUrls(msg, body).length === 0)) return;
+  if (!image && !doc && !body.trim() && collectUrls(msg, body).length === 0) {
+    if (isPrivate && msg.document) {
+      await tg("sendMessage", { chat_id: chat.id, text: "Из файлов я читаю картинки, JSON/GeoJSON, CSV и текст до 2 МБ." });
+    }
+    return;
+  }
 
   let imageRefs: ImageRef[] = image ? [image] : [];
   let fullText = body;
@@ -439,7 +453,7 @@ async function handleMessage(msg: any) {
     chat_id: chat.id, text: "🔎 Смотрю…", reply_to_message_id: msg.message_id,
   });
   if (!status) return;
-  await processMessage(msg, fullText, status.message_id, imageRefs).catch(async (e) => {
+  await processMessage(msg, fullText, status.message_id, imageRefs, doc).catch(async (e) => {
     console.error(e);
     await tg("editMessageText", { chat_id: chat.id, message_id: status.message_id, text: "😵 Что-то сломалось, попробуй ещё раз." });
   });

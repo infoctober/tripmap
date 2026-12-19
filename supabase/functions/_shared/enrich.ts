@@ -39,7 +39,7 @@ const DETAIL_SCHEMA = {
 
 const clean = (v: unknown, max = 600) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
 
-async function gemini(system: string, text: string, schema: unknown): Promise<any> {
+export async function gemini(system: string, text: string, schema: unknown): Promise<any> {
   const model = optEnv("GEMINI_MODEL") ?? "gemini-3.5-flash";
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: "POST",
@@ -75,7 +75,8 @@ function pickImages(ids: unknown, page: Source): Photo[] {
 async function fromDetailPages(places: PlaceDraft[]): Promise<void> {
   const targets = places
     .map((p, i) => ({ p, i }))
-    .filter(({ p }) => p.info_url && !/wikipedia\.org/.test(p.info_url))
+    // Википедию и карты (Google Maps и т. п.) как страницу места не открываем: там нечего читать.
+    .filter(({ p }) => p.info_url && !/wikipedia\.org|google\.[a-z.]+\/maps|maps\.google|goo\.gl|maps\.app\.goo\.gl|openstreetmap\.org/.test(p.info_url))
     .slice(0, MAX_DETAIL_PAGES);
   if (!targets.length) return;
 

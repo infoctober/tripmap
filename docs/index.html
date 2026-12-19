@@ -105,6 +105,23 @@
 // ⚙️ Адрес функции api в Supabase. Замени YOUR-PROJECT-REF на ref своего проекта.
 const API_URL = "https://pckqvlgplzazruequgcp.supabase.co/functions/v1/api";
 
+// ---------- самообновление ----------
+// Telegram может держать старую копию страницы. Сверяем дату файла на сервере и, если он новее, перезагружаемся.
+(async () => {
+  try {
+    const res = await fetch(location.pathname + "?check=" + Date.now(), { method: "HEAD", cache: "no-store" });
+    const server = Date.parse(res.headers.get("last-modified") || "");
+    const mine = Date.parse(document.lastModified);
+    if (!Number.isFinite(server) || !Number.isFinite(mine) || server <= mine + 1000) return;
+    const key = "trip-map.reloadedFor";
+    if (sessionStorage.getItem(key) === String(server)) return; // уже перезагружались ради этой версии
+    sessionStorage.setItem(key, String(server));
+    const u = new URL(location.href);
+    u.searchParams.set("v", String(Math.floor(server / 1000)));
+    location.replace(u.toString()); // хеш с данными Telegram сохраняется
+  } catch {}
+})();
+
 const COLORS = { market: "#e8f5e9", food: "#fff3e0", coffee: "#efebe9", bar: "#fce4ec", sight: "#e3f2fd", shop: "#f3e5f5", other: "#eeeeee" };
 const tg = window.Telegram?.WebApp;
 const state = { places: [], cats: {}, city: "", cat: "", status: "", selected: null, moving: null, listView: false };

@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Карта поездки</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #fff);
+    --bg2: var(--tg-theme-secondary-bg-color, #f2f2f5);
+    --text: var(--tg-theme-text-color, #111);
+    --hint: var(--tg-theme-hint-color, #888);
+    --accent: var(--tg-theme-button-color, #2a7de1);
+    --accent-text: var(--tg-theme-button-text-color, #fff);
+    --danger: var(--tg-theme-destructive-text-color, #d93838);
+    --link: var(--tg-theme-link-color, #2a7de1);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  button { font: inherit; color: inherit; border: 0; cursor: pointer; }
+
+  #filters { padding: 8px 8px 6px; background: var(--bg); z-index: 500; box-shadow: 0 1px 0 rgba(0,0,0,.06); }
+  .row { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 4px; }
+  .row::-webkit-scrollbar { display: none; }
+  .chip { flex: none; padding: 5px 11px; border-radius: 16px; background: var(--bg2); white-space: nowrap; font-size: 14px; }
+  .chip.on { background: var(--accent); color: var(--accent-text); }
+  .chip.icon { padding: 5px 9px; }
+
+  #main { position: relative; flex: 1; min-height: 0; }
+  #map { position: absolute; inset: 0; }
+  #list { position: absolute; inset: 0; z-index: 650; overflow-y: auto; background: var(--bg); display: none; padding: 4px 0 90px; }
+  body.listview #list { display: block; }
+
+  .pin { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font-size: 18px;
+    border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.35); }
+  .pin.visited { filter: grayscale(1); opacity: .65; }
+  .pin.sel { transform: scale(1.25); box-shadow: 0 0 0 3px var(--accent); }
+  .leaflet-div-icon { background: none; border: 0; }
+
+  .city-h { padding: 12px 14px 4px; font-weight: 600; color: var(--hint); font-size: 13px; text-transform: uppercase; letter-spacing: .03em; }
+  .item { display: flex; gap: 10px; align-items: flex-start; padding: 9px 14px; width: 100%; text-align: left; background: none; }
+  .item .e { font-size: 20px; width: 26px; text-align: center; }
+  .item .n { font-weight: 500; }
+  .item .d { color: var(--hint); font-size: 13px; }
+  .item.visited .n { text-decoration: line-through; color: var(--hint); }
+  .warn { color: #c77700; font-size: 13px; }
+  .empty { padding: 40px 20px; text-align: center; color: var(--hint); }
+
+  #sheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 800; background: var(--bg);
+    border-radius: 16px 16px 0 0; box-shadow: 0 -2px 16px rgba(0,0,0,.18); padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
+    max-height: 70%; overflow-y: auto; transform: translateY(105%); transition: transform .2s; }
+  #sheet.open { transform: none; }
+  #sheet h2 { margin: 0 0 2px; font-size: 18px; }
+  #sheet .meta { color: var(--hint); font-size: 13px; margin-bottom: 8px; }
+  #sheet p { margin: 6px 0; }
+  #sheet a { color: var(--link); word-break: break-all; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .btn { padding: 8px 12px; border-radius: 10px; background: var(--bg2); }
+  .btn.primary { background: var(--accent); color: var(--accent-text); }
+  .btn.danger { color: var(--danger); }
+  .close { position: absolute; top: 8px; right: 10px; background: none; font-size: 22px; color: var(--hint); }
+  label { display: block; font-size: 13px; color: var(--hint); margin: 8px 0 3px; }
+  input, select, textarea { width: 100%; font: inherit; color: var(--text); background: var(--bg2); border: 0; border-radius: 8px; padding: 8px 10px; }
+  textarea { min-height: 70px; resize: vertical; }
+
+  #banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 700; display: none;
+    background: var(--accent); color: var(--accent-text); padding: 8px 12px; border-radius: 20px; box-shadow: 0 2px 8px rgba(0,0,0,.2); white-space: nowrap; }
+  #banner button { background: rgba(255,255,255,.25); color: inherit; border-radius: 12px; padding: 2px 8px; margin-left: 8px; }
+  #toast { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 900; background: rgba(0,0,0,.8); color: #fff;
+    padding: 8px 14px; border-radius: 18px; display: none; font-size: 14px; }
+  #fab { position: absolute; right: 12px; bottom: 24px; z-index: 660; display: flex; flex-direction: column; gap: 8px; }
+  #fab button { width: 44px; height: 44px; border-radius: 50%; background: var(--bg); box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 19px; }
+  body.sheet-open #fab { display: none; }
+  @media (prefers-reduced-motion: reduce) { #sheet { transition: none; } }
+</style>
+</head>
+<body>
+<div id="filters">
+  <div class="row" id="cityRow"></div>
+  <div class="row" id="catRow"></div>
+</div>
+<div id="main">
+  <div id="map"></div>
+  <div id="list"></div>
+  <div id="banner"><span>Тапни по карте, куда поставить</span><button id="cancelMove">Отмена</button></div>
+  <div id="fab">
+    <button id="viewBtn" title="Список">☰</button>
+    <button id="reloadBtn" title="Обновить">⟳</button>
+  </div>
+  <div id="sheet"><button class="close" id="closeSheet">×</button><div id="sheetBody"></div></div>
+  <div id="toast"></div>
+</div>
+
+<script>
+// ⚙️ Адрес функции api в Supabase. Замени YOUR-PROJECT-REF на ref своего проекта.
+const API_URL = "https://pckqvlgplzazruequgcp.supabase.co/functions/v1/api";
+
+const COLORS = { market: "#e8f5e9", food: "#fff3e0", coffee: "#efebe9", bar: "#fce4ec", sight: "#e3f2fd", shop: "#f3e5f5", other: "#eeeeee" };
+const tg = window.Telegram?.WebApp;
+const state = { places: [], cats: {}, city: "", cat: "", status: "", selected: null, moving: null, listView: false };
+const markers = new Map();
+const $ = (id) => document.getElementById(id);
+
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c != null && c !== false) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+
+function fill(node, ...kids) { node.replaceChildren(...kids.flat().filter((k) => k != null && k !== false)); }
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.style.display = "none"), 2200);
+}
+
+async function api(action, extra = {}) {
+  const res = await fetch(API_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ initData: tg?.initData ?? "", action, ...extra }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Ошибка ${res.status}`);
+  return data;
+}
+
+const catOf = (p) => state.cats[p.category] || state.cats.other || { emoji: "📍", label: "Другое" };
+const hasPoint = (p) => p.lat != null && p.lon != null;
+const visible = () => state.places.filter((p) =>
+  (!state.city || (p.city || "Без города") === state.city) &&
+  (!state.cat || p.category === state.cat) &&
+  (!state.status || p.status === state.status));
+
+// ---------- карта ----------
+const map = L.map("map", { zoomControl: false, attributionControl: true }).setView([48.17, 17.9], 7);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+}).addTo(map);
+map.on("click", async (e) => {
+  if (!state.moving) { if (state.selected) closeSheet(); return; }
+  const p = state.moving;
+  stopMove();
+  try {
+    const { place } = await api("move", { id: p.id, lat: e.latlng.lat, lon: e.latlng.lng });
+    replace(place); toast("Точка сохранена"); select(place.id, false);
+  } catch (err) { toast(err.message); }
+});
+
+function icon(p) {
+  const cls = ["pin", p.status === "visited" ? "visited" : "", state.selected === p.id ? "sel" : ""].join(" ");
+  return L.divIcon({
+    className: "", iconSize: [34, 34], iconAnchor: [17, 17],
+    html: `<div class="${cls}" style="background:${COLORS[p.category] || COLORS.other}">${catOf(p).emoji}</div>`,
+  });
+}
+
+function drawMarkers(fit) {
+  const vis = new Set(visible().map((p) => p.id));
+  for (const [id, m] of markers) if (!vis.has(id)) { m.remove(); markers.delete(id); }
+  const pts = [];
+  for (const p of visible()) {
+    if (!hasPoint(p)) continue;
+    pts.push([p.lat, p.lon]);
+    let m = markers.get(p.id);
+    if (!m) {
+      m = L.marker([p.lat, p.lon], { icon: icon(p) }).addTo(map).on("click", () => select(p.id, false));
+      markers.set(p.id, m);
+    } else { m.setLatLng([p.lat, p.lon]); m.setIcon(icon(p)); }
+  }
+  if (fit && pts.length) map.fitBounds(pts, { padding: [40, 40], maxZoom: 15 });
+}
+
+// ---------- фильтры ----------
+function chip(label, on, onclick) { return el("button", { class: "chip" + (on ? " on" : ""), onclick }, label); }
+
+function drawFilters() {
+  const cities = [...new Set(state.places.map((p) => p.city || "Без города"))].sort();
+  $("cityRow").replaceChildren(
+    chip("Все города", !state.city, () => setFilter("city", "")),
+    ...cities.map((c) => chip(c, state.city === c, () => setFilter("city", c))),
+  );
+  const used = new Set(state.places.map((p) => p.category));
+  $("catRow").replaceChildren(
+    chip("Все", !state.cat, () => setFilter("cat", "")),
+    ...Object.entries(state.cats).filter(([k]) => used.has(k))
+      .map(([k, c]) => chip(`${c.emoji} ${c.label}`, state.cat === k, () => setFilter("cat", k))),
+    chip("Хочу", state.status === "want", () => setFilter("status", state.status === "want" ? "" : "want")),
+    chip("Были", state.status === "visited", () => setFilter("status", state.status === "visited" ? "" : "visited")),
+  );
+}
+
+function setFilter(key, val) { state[key] = val; render(true); }
+
+// ---------- список ----------
+function drawList() {
+  const items = visible();
+  if (!state.places.length) {
+    fill($("list"), el("div", { class: "empty" }, "Пока пусто. Кинь боту ссылку или текст с местами."));
+    return;
+  }
+  if (!items.length) { fill($("list"), el("div", { class: "empty" }, "Ничего не подходит под фильтры.")); return; }
+  const byCity = {};
+  for (const p of items) (byCity[p.city || "Без города"] ??= []).push(p);
+  const out = [];
+  for (const city of Object.keys(byCity).sort()) {
+    out.push(el("div", { class: "city-h" }, city));
+    for (const p of byCity[city]) {
+      out.push(el("button", { class: "item" + (p.status === "visited" ? " visited" : ""), onclick: () => select(p.id, true) },
+        el("span", { class: "e" }, catOf(p).emoji),
+        el("span", {},
+          el("div", { class: "n" }, p.name),
+          p.description ? el("div", { class: "d" }, p.description) : null,
+          hasPoint(p) ? null : el("div", { class: "warn" }, "⚠️ без точки — открой и поставь"),
+        )));
+    }
+  }
+  fill($("list"), ...out);
+}
+
+// ---------- карточка места ----------
+function select(id, fromList) {
+  state.selected = id;
+  const p = state.places.find((x) => x.id === id);
+  if (!p) return closeSheet();
+  if (fromList && hasPoint(p)) { setListView(false); map.setView([p.lat, p.lon], Math.max(map.getZoom(), 15)); }
+  drawMarkers(false);
+  showCard(p);
+}
+
+function openLink(url) { if (tg?.openLink) tg.openLink(url); else window.open(url, "_blank"); }
+
+function showCard(p) {
+  const c = catOf(p);
+  const nav = hasPoint(p)
+    ? `https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}`
+    : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([p.name, p.city].filter(Boolean).join(", "))}`;
+  const src = typeof p.source_url === "string" && /^https?:\/\//.test(p.source_url) ? p.source_url : null;
+  fill($("sheetBody"), 
+    el("h2", {}, `${c.emoji} ${p.name}`),
+    el("div", { class: "meta" }, [c.label, p.city, p.status === "visited" ? "✔︎ были" : "хочу"].filter(Boolean).join(" · ")),
+    p.description ? el("p", {}, p.description) : null,
+    p.address ? el("p", { class: "meta" }, p.address) : null,
+    hasPoint(p) ? null : el("p", { class: "warn" }, "⚠️ Точка не найдена. Нажми «Поставить точку»."),
+    src ? el("p", {}, "Откуда: ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); openLink(src); } }, shortUrl(src))) : null,
+    p.added_by_name ? el("div", { class: "meta" }, `Добавил(а): ${p.added_by_name}`) : null,
+    el("div", { class: "actions" },
+      el("button", { class: "btn primary", onclick: () => setStatus(p, p.status === "visited" ? "want" : "visited") },
+        p.status === "visited" ? "↩︎ Ещё хотим" : "✔︎ Были"),
+      el("button", { class: "btn", onclick: () => openLink(nav) }, "🧭 Маршрут"),
+      el("button", { class: "btn", onclick: () => showEdit(p) }, "✏️ Изменить"),
+      el("button", { class: "btn", onclick: () => startMove(p) }, hasPoint(p) ? "📍 Переставить" : "📍 Поставить точку"),
+      el("button", { class: "btn danger", onclick: () => remove(p) }, "🗑"),
+    ),
+  );
+  openSheet();
+}
+
+function shortUrl(u) { try { const x = new URL(u); return x.hostname.replace(/^www\./, "") + (x.pathname.length > 1 ? x.pathname.slice(0, 30) + (x.pathname.length > 30 ? "…" : "") : ""); } catch { return u; } }
+
+function showEdit(p) {
+  const name = el("input", { id: "f-name" }); name.value = p.name;
+  const city = el("input", { id: "f-city" }); city.value = p.city || "";
+  const cat = el("select", { id: "f-cat" }, Object.entries(state.cats).map(([k, c]) => {
+    const o = el("option", { value: k }, `${c.emoji} ${c.label}`); if (k === p.category) o.selected = true; return o;
+  }));
+  const desc = el("textarea", { id: "f-desc" }); desc.value = p.description || "";
+  fill($("sheetBody"), 
+    el("h2", {}, "Изменить"),
+    el("label", { for: "f-name" }, "Название"), name,
+    el("label", { for: "f-city" }, "Город"), city,
+    el("label", { for: "f-cat" }, "Категория"), cat,
+    el("label", { for: "f-desc" }, "Описание"), desc,
+    el("div", { class: "actions" },
+      el("button", { class: "btn primary", onclick: async () => {
+        try {
+          const { place } = await api("update", { id: p.id, patch: { name: name.value, city: city.value, category: cat.value, description: desc.value } });
+          replace(place); render(false); showCard(place); toast("Сохранено");
+        } catch (e) { toast(e.message); }
+      } }, "Сохранить"),
+      el("button", { class: "btn", onclick: () => showCard(p) }, "Отмена"),
+    ),
+  );
+  openSheet();
+}
+
+async function setStatus(p, status) {
+  try { const { place } = await api("update", { id: p.id, patch: { status } }); replace(place); render(false); showCard(place); }
+  catch (e) { toast(e.message); }
+}
+
+function confirmBox(msg) {
+  return new Promise((resolve) => {
+    if (tg?.showConfirm && tg.isVersionAtLeast?.("6.2")) tg.showConfirm(msg, resolve);
+    else {
+      fill($("sheetBody"), el("p", {}, msg), el("div", { class: "actions" },
+        el("button", { class: "btn danger", onclick: () => resolve(true) }, "Удалить"),
+        el("button", { class: "btn", onclick: () => resolve(false) }, "Отмена")));
+    }
+  });
+}
+
+async function remove(p) {
+  if (!(await confirmBox(`Удалить «${p.name}» с карты?`))) return showCard(p);
+  try {
+    await api("delete", { id: p.id });
+    state.places = state.places.filter((x) => x.id !== p.id);
+    closeSheet(); render(false); toast("Удалено");
+  } catch (e) { toast(e.message); }
+}
+
+function startMove(p) {
+  state.moving = p; closeSheet(); setListView(false);
+  if (hasPoint(p)) map.setView([p.lat, p.lon], Math.max(map.getZoom(), 16));
+  $("banner").style.display = "block";
+}
+function stopMove() { state.moving = null; $("banner").style.display = "none"; }
+$("cancelMove").onclick = () => { const p = state.moving; stopMove(); if (p) select(p.id, false); };
+
+function openSheet() { $("sheet").classList.add("open"); document.body.classList.add("sheet-open"); tg?.BackButton?.show(); }
+function closeSheet() {
+  $("sheet").classList.remove("open"); document.body.classList.remove("sheet-open"); tg?.BackButton?.hide();
+  if (state.selected) { state.selected = null; drawMarkers(false); }
+}
+$("closeSheet").onclick = closeSheet;
+tg?.BackButton?.onClick(closeSheet);
+
+function replace(place) {
+  const i = state.places.findIndex((x) => x.id === place.id);
+  if (i >= 0) state.places[i] = place; else state.places.push(place);
+}
+
+function setListView(on) {
+  state.listView = on;
+  document.body.classList.toggle("listview", on);
+  $("viewBtn").textContent = on ? "🗺" : "☰";
+  if (!on) setTimeout(() => map.invalidateSize(), 0);
+}
+$("viewBtn").onclick = () => setListView(!state.listView);
+$("reloadBtn").onclick = () => load(false);
+
+function render(fit) { drawFilters(); drawMarkers(fit); drawList(); }
+
+async function load(fit) {
+  try {
+    const data = await api("list");
+    state.places = data.places; state.cats = data.categories;
+    render(fit);
+    if (state.selected) { const p = state.places.find((x) => x.id === state.selected); p ? showCard(p) : closeSheet(); }
+  } catch (e) {
+    fill($("list"), el("div", { class: "empty" }, e.message));
+    setListView(true);
+  }
+}
+
+if (tg) {
+  tg.ready(); tg.expand();
+  tg.disableVerticalSwipes?.(); // чтобы движение карты пальцем не закрывало приложение
+}
+if (!tg?.initData) {
+  fill($("list"), el("div", { class: "empty" }, "Открой карту из Telegram-бота: кнопка «Карта» в чате с ним."));
+  setListView(true);
+} else {
+  load(true);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) load(false); });
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+project_id = "trip-map"
+
+[functions.bot]
+verify_jwt = false
+
+[functions.api]
+verify_jwt = false

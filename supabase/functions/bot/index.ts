@@ -1,0 +1,317 @@
+// Webhook Telegram-бота: принимает текст или ссылки, находит места, предлагает добавить их на карту.
+import {
+  allowedUserIds, CATEGORIES, db, env, escapeHtml, findDuplicate, loadExisting, optEnv, tg,
+  type PlaceDraft,
+} from "../_shared/common.ts";
+import { extractPlaces, fetchSource, findUrls, geocode, type Source } from "../_shared/extract.ts";
+
+declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
+
+const HELP = `Кидай сюда что угодно про места:
+• текст: «Вена, Café Sperl — штрудель; Demel»
+• ссылку на сайт заведения
+• ссылку на статью или подборку
+• TikTok: возьму подпись к ролику, само видео не смотрю
+
+Я найду места и спрошу, какие добавить. Карта открывается кнопкой «Карта» внизу.
+
+/map — открыть карту
+/id — мой Telegram ID`;
+
+function userName(u: any): string {
+  return [u?.first_name, u?.last_name].filter(Boolean).join(" ") || (u?.username ? `@${u.username}` : String(u?.id ?? "?"));
+}
+
+function mapButton(chatType: string) {
+  const url = optEnv("MINIAPP_URL");
+  if (!url) return [];
+  // Кнопка web_app работает только в личных чатах; в группе даём ссылку на Mini App, если она задана.
+  if (chatType === "private") return [[{ text: "🗺 Открыть карту", web_app: { url } }]];
+  const link = optEnv("MINIAPP_LINK");
+  return link ? [[{ text: "🗺 Открыть карту", url: link }]] : [];
+}
+
+function placeLine(p: PlaceDraft, i: number, withDescription: boolean): string {
+  const cat = CATEGORIES[p.category] ?? CATEGORIES.other;
+  const flags = [
+    p.duplicate_of ? "🔁 уже на карте" : "",
+    p.lat == null ? "⚠️ без точки" : "",
+  ].filter(Boolean).join(", ");
+  let line = `${i + 1}. ${cat.emoji} <b>${escapeHtml(p.name)}</b>${p.city ? ` · ${escapeHtml(p.city)}` : ""}`;
+  if (flags) line += ` — ${flags}`;
+  if (withDescription && p.description) line += `\n    <i>${escapeHtml(p.description)}</i>`;
+  return line;
+}
+
+function draftText(items: PlaceDraft[], header: string): string {
+  const withDesc = items.length <= 12;
+  const lines: string[] = [header];
+  let len = header.length;
+  for (let i = 0; i < items.length; i++) {
+    const l = placeLine(items[i], i, withDesc);
+    if (len + l.length > 3600) {
+      lines.push(`…и ещё ${items.length - i}`);
+      break;
+    }
+    lines.push(l);
+    len += l.length + 1;
+  }
+  if (items.some((p) => p.lat == null)) {
+    lines.push("\n⚠️ Места без точки сохранятся в списке, точку можно поставить на карте.");
+  }
+  return lines.join("\n");
+}
+
+function mainKeyboard(draftId: number, items: PlaceDraft[]) {
+  const n = items.filter((p) => !p.duplicate_of).length;
+  const first = n > 0
+    ? [{ text: `✅ Добавить ${n === items.length ? "все" : "новые"} (${n})`, callback_data: `a:${draftId}` }]
+    : [];
+  return {
+    inline_keyboard: [
+      [...first, { text: "☑️ Выбрать", callback_data: `p:${draftId}` }],
+      [{ text: "✖️ Отмена", callback_data: `c:${draftId}` }],
+    ],
+  };
+}
+
+function pickKeyboard(draftId: number, items: PlaceDraft[]) {
+  const rows = items.slice(0, 40).map((p, i) => {
+    const label = `${p.selected ? "✅" : "⬜"} ${i + 1}. ${p.name}`.slice(0, 40);
+    return [{ text: label, callback_data: `t:${draftId}:${i}` }];
+  });
+  const n = items.filter((p) => p.selected).length;
+  rows.push([
+    { text: `💾 Сохранить (${n})`, callback_data: `s:${draftId}` },
+    { text: "✖️ Отмена", callback_data: `c:${draftId}` },
+  ]);
+  return { inline_keyboard: rows };
+}
+
+/** Ссылки из текста и из «скрытых» ссылок в форматировании. */
+function collectUrls(msg: any, text: string): string[] {
+  const urls = findUrls(text);
+  for (const e of [...(msg.entities ?? []), ...(msg.caption_entities ?? [])]) {
+    if (e.type === "text_link" && e.url) urls.push(e.url);
+  }
+  return [...new Set(urls)].slice(0, 5);
+}
+
+async function processMessage(msg: any, text: string, statusMessageId: number) {
+  const chatId = msg.chat.id;
+  const urls = collectUrls(msg, text);
+  const sources: Source[] = await Promise.all(urls.map(fetchSource));
+  const notes = sources.filter((s) => s.note).map((s) => `• ${escapeHtml(s.url)}: ${s.note}`);
+
+  let places: PlaceDraft[];
+  try {
+    places = await extractPlaces(text, sources);
+  } catch (e) {
+    console.error(e);
+    await tg("editMessageText", {
+      chat_id: chatId, message_id: statusMessageId,
+      text: "😵 Не получилось разобрать: ошибка распознавания. Попробуй ещё раз чуть позже.",
+    });
+    return;
+  }
+
+  if (!places.length) {
+    const tips = sources.some((s) => !s.ok)
+      ? "\n\nСкопируй сюда текст страницы или напиши название и город."
+      : "";
+    await tg("editMessageText", {
+      chat_id: chatId, message_id: statusMessageId, parse_mode: "HTML",
+      text: `🤷 Не нашёл конкретных мест.${notes.length ? "\n" + notes.join("\n") : ""}${tips}`,
+      disable_web_page_preview: true,
+    });
+    return;
+  }
+
+  await tg("editMessageText", {
+    chat_id: chatId, message_id: statusMessageId,
+    text: `🔎 Нашёл ${places.length}, ищу на карте…`,
+  });
+
+  const existing = await loadExisting();
+  const sourceUrl = urls[0] ?? null;
+  const items: PlaceDraft[] = [];
+  for (const p of places) {
+    const g = await geocode(p);
+    const dup = findDuplicate(g, existing);
+    items.push({ ...g, source_url: sourceUrl, duplicate_of: dup?.id ?? null, selected: !dup });
+  }
+
+  // Старые черновики не храним дольше недели.
+  await db.from("drafts").delete().lt("created_at", new Date(Date.now() - 7 * 86_400_000).toISOString());
+
+  const { data: draft, error } = await db.from("drafts").insert({
+    chat_id: chatId,
+    message_id: statusMessageId,
+    user_id: msg.from.id,
+    user_name: userName(msg.from),
+    source_url: sourceUrl,
+    items,
+  }).select("id").single();
+  if (error) throw error;
+
+  const header = `Нашёл ${items.length} ${plural(items.length, "место", "места", "мест")}:`;
+  await tg("editMessageText", {
+    chat_id: chatId, message_id: statusMessageId, parse_mode: "HTML",
+    text: draftText(items, header) + (notes.length ? `\n\n${notes.join("\n")}` : ""),
+    reply_markup: mainKeyboard(draft.id, items),
+    disable_web_page_preview: true,
+  });
+}
+
+function plural(n: number, one: string, few: string, many: string): string {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
+  const rows = items.filter((p) => p.selected).map((p) => ({
+    name: p.name,
+    city: p.city ?? null,
+    country: p.country ?? null,
+    address: p.address ?? null,
+    category: p.category,
+    description: p.description ?? null,
+    lat: p.lat ?? null,
+    lon: p.lon ?? null,
+    source_url: p.source_url ?? draft.source_url ?? null,
+    added_by_id: cq.from.id,
+    added_by_name: userName(cq.from),
+  }));
+  if (rows.length) {
+    const { error } = await db.from("places").insert(rows);
+    if (error) throw error;
+  }
+  await db.from("drafts").update({ state: "done", items }).eq("id", draft.id);
+  const saved = items.filter((p) => p.selected);
+  const text = rows.length
+    ? draftText(saved, `✅ Добавлено на карту: ${rows.length}`)
+    : "Ничего не добавлено.";
+  await tg("editMessageText", {
+    chat_id: draft.chat_id, message_id: cq.message.message_id, parse_mode: "HTML", text,
+    reply_markup: { inline_keyboard: mapButton(cq.message.chat.type) },
+    disable_web_page_preview: true,
+  });
+}
+
+async function handleCallback(cq: any) {
+  const answer = (text?: string) => tg("answerCallbackQuery", { callback_query_id: cq.id, text });
+  if (!allowedUserIds().has(cq.from.id)) return answer("Нет доступа");
+
+  const [action, idStr, idxStr] = String(cq.data ?? "").split(":");
+  const { data: draft } = await db.from("drafts").select("*").eq("id", Number(idStr)).maybeSingle();
+  if (!draft || draft.state === "done" || draft.state === "cancelled") return answer("Уже неактуально");
+  const items: PlaceDraft[] = draft.items ?? [];
+  const chatId = draft.chat_id;
+  const messageId = cq.message.message_id;
+
+  switch (action) {
+    case "a": // добавить все новые
+      items.forEach((p) => (p.selected = !p.duplicate_of));
+      await saveDraft(draft, items, cq);
+      return answer("Добавлено");
+    case "p": // режим выбора
+      await db.from("drafts").update({ state: "picking" }).eq("id", draft.id);
+      await tg("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: pickKeyboard(draft.id, items) });
+      return answer();
+    case "t": { // переключить одно место
+      const i = Number(idxStr);
+      if (items[i]) items[i].selected = !items[i].selected;
+      await db.from("drafts").update({ items }).eq("id", draft.id);
+      await tg("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: pickKeyboard(draft.id, items) });
+      return answer();
+    }
+    case "s":
+      await saveDraft(draft, items, cq);
+      return answer("Сохранено");
+    case "c":
+      await db.from("drafts").update({ state: "cancelled" }).eq("id", draft.id);
+      await tg("editMessageText", { chat_id: chatId, message_id: messageId, text: "Отменено." });
+      return answer();
+    default:
+      return answer();
+  }
+}
+
+async function handleMessage(msg: any) {
+  const chat = msg.chat;
+  const text: string = msg.text ?? msg.caption ?? "";
+  const isPrivate = chat.type === "private";
+  const command = text.startsWith("/") ? text.split(/[\s@]/)[0].toLowerCase() : "";
+
+  if (command === "/id") {
+    return tg("sendMessage", { chat_id: chat.id, text: `Твой Telegram ID: ${msg.from.id}` });
+  }
+  if (!allowedUserIds().has(msg.from?.id)) {
+    if (isPrivate) {
+      await tg("sendMessage", {
+        chat_id: chat.id,
+        text: `Это приватный бот. Твой Telegram ID: ${msg.from?.id}\nПопроси владельца добавить его в ALLOWED_USER_IDS.`,
+      });
+    }
+    return;
+  }
+
+  if (command === "/start" || command === "/help") {
+    const url = optEnv("MINIAPP_URL");
+    if (isPrivate && url) {
+      await tg("setChatMenuButton", { chat_id: chat.id, menu_button: { type: "web_app", text: "Карта", web_app: { url } } });
+    }
+    return tg("sendMessage", { chat_id: chat.id, text: HELP, reply_markup: { inline_keyboard: mapButton(chat.type) } });
+  }
+  if (command === "/map") {
+    const kb = mapButton(chat.type);
+    return tg("sendMessage", {
+      chat_id: chat.id,
+      text: kb.length ? "Карта:" : "Адрес карты не настроен (MINIAPP_URL).",
+      reply_markup: { inline_keyboard: kb },
+    });
+  }
+
+  const body = command === "/add" ? text.replace(/^\/add(@\S+)?\s*/i, "") : text;
+  // В группе разбираем только сообщения со ссылкой или командой /add, чтобы не трогать обычную переписку.
+  if (!isPrivate && command !== "/add" && collectUrls(msg, body).length === 0) return;
+  if (!body.trim() && collectUrls(msg, body).length === 0) return;
+
+  const status = await tg("sendMessage", {
+    chat_id: chat.id, text: "🔎 Смотрю…", reply_to_message_id: msg.message_id,
+  });
+  if (!status) return;
+  await processMessage(msg, body, status.message_id).catch(async (e) => {
+    console.error(e);
+    await tg("editMessageText", { chat_id: chat.id, message_id: status.message_id, text: "😵 Что-то сломалось, попробуй ещё раз." });
+  });
+}
+
+Deno.serve(async (req) => {
+  if (req.method !== "POST") return new Response("ok");
+  if (req.headers.get("x-telegram-bot-api-secret-token") !== env("TELEGRAM_WEBHOOK_SECRET")) {
+    return new Response("forbidden", { status: 401 });
+  }
+  const update = await req.json().catch(() => null);
+  if (!update) return new Response("bad request", { status: 400 });
+
+  try {
+    if (update.callback_query) {
+      await handleCallback(update.callback_query).catch(async (e) => {
+        console.error(e);
+        await tg("answerCallbackQuery", { callback_query_id: update.callback_query.id, text: "Ошибка, попробуй ещё раз" });
+      });
+    }
+    else if (update.message) {
+      // Не ждём распознавания: Telegram получает ответ сразу, работа идёт в фоне.
+      const p = handleMessage(update.message);
+      if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(p.catch((e) => console.error(e)));
+      else await p;
+    }
+  } catch (e) {
+    console.error("update failed", e);
+  }
+  return new Response("ok");
+});

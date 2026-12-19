@@ -248,6 +248,11 @@ export async function fetchSource(url: string): Promise<Source> {
       await res.body?.cancel();
       return { url, text: "", ok: false, note: `сайт ответил ${res.status}` };
     }
+    if (/^image\/(jpeg|png|webp|gif|avif)/i.test(type) && res.finalUrl.startsWith("https://")) {
+      // Ссылка прямо на картинку: это фото, которое прислали к месту.
+      await res.body?.cancel();
+      return { url, text: "[IMG 1: picture linked in the user message]", ok: true, images: [{ url: res.finalUrl, alt: "" }], links: [], ogImage: null };
+    }
     if (!/html|text\/plain|xml/.test(type)) {
       await res.body?.cancel();
       return { url, text: "", ok: false, note: `не страница (${type.split(";")[0] || "неизвестный тип"})` };
@@ -288,6 +293,7 @@ For each place:
   else "Café Sperl, Wien, Austria".
 - category: one of ${Object.keys(CATEGORIES).join(", ")} (market = Christmas or other markets/fairs).
 - description: one short sentence in Russian on why it is worth going or what to try, based only on the content. Empty string if nothing useful.
+- hours: opening hours, or for markets and events the dates of this season, if the user message or content states them (e.g. "до 21:00", "15.11–23.12, 10:00–21:00"). Empty if not stated.
 Include only places the content recommends or presents as worth visiting. Skip places it advises against
 (e.g. "skip the New York Cafe, go to Párisi Udvar instead" → only Párisi Udvar) and places mentioned only as background.
 Content may include screenshots (social media posts, stories, guides). Read all visible text in them: captions, overlays,
@@ -317,6 +323,7 @@ const RESPONSE_SCHEMA = {
           geo_query: { type: "STRING" },
           photo_ids: { type: "ARRAY", items: { type: "STRING" } },
           detail_link: { type: "STRING" },
+          hours: { type: "STRING" },
           category: { type: "STRING", enum: Object.keys(CATEGORIES) },
           description: { type: "STRING" },
         },
@@ -351,6 +358,7 @@ export function parsePlacesJson(raw: string): PlaceDraft[] {
       geo_query: clean(p.geo_query),
       photo_ids: Array.isArray(p.photo_ids) ? p.photo_ids.filter((x: unknown) => typeof x === "string").slice(0, 3) : [],
       detail_link: clean(p.detail_link),
+      hours: clean(p.hours),
       category: normCategory(p.category),
       description: clean(p.description),
     }));

@@ -67,6 +67,7 @@ export interface PlaceDraft {
   selected?: boolean;
   duplicate_of?: string | null;
   updates?: string[]; // что добавится к уже сохранённому месту (для дубликатов)
+  from_user?: boolean; // данные из сообщения самого пользователя: заменяют старые
 }
 
 export function escapeHtml(s: string): string {
@@ -170,11 +171,17 @@ export const UPDATE_LABELS: Record<string, string> = {
  * Что можно добавить к уже сохранённому месту, ничего не затирая: заполняются только пустые поля,
  * новые фото добавляются к старым (не больше 4). Правки, сделанные вручную на карте, не трогаются.
  */
-export function mergePatch(e: ExistingPlace, p: PlaceDraft): { patch: Record<string, unknown>; updates: string[] } {
+export function mergePatch(
+  e: ExistingPlace,
+  p: PlaceDraft,
+  opts: { fromUser?: boolean } = {},
+): { patch: Record<string, unknown>; updates: string[] } {
   const patch: Record<string, unknown> = {};
   const updates: string[] = [];
+  // Что пользователь написал сам (часы, адрес, описание), заменяет старое: это его поправка.
+  const overridable = new Set(opts.fromUser ? ["address", "description", "hours"] : []);
   for (const k of ["address", "description", "hours", "info", "info_url"] as const) {
-    if (!e[k] && p[k]) {
+    if (p[k] && (!e[k] || (overridable.has(k) && e[k] !== p[k]))) {
       patch[k] = p[k];
       updates.push(k);
     }
@@ -186,8 +193,9 @@ export function mergePatch(e: ExistingPlace, p: PlaceDraft): { patch: Record<str
   }
   const old = Array.isArray(e.photos) ? e.photos : [];
   const fresh = (p.photos ?? []).filter((ph) => !old.some((o) => o.url === ph.url));
-  if (fresh.length && old.length < 4) {
-    patch.photos = [...old, ...fresh].slice(0, 4);
+  if (fresh.length && (old.length < 4 || opts.fromUser)) {
+    // Фото, присланное пользователем, ставим первым.
+    patch.photos = (opts.fromUser ? [...fresh, ...old] : [...old, ...fresh]).slice(0, 4);
     updates.push("photos");
   }
   return { patch, updates };

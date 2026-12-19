@@ -156,13 +156,16 @@ async function processMessage(msg: any, text: string, statusMessageId: number, i
   });
 
   const existing = await loadExisting();
-  const sourceUrl = urls[0] ?? null;
+  const sourceUrl = sources.find((s) => !s.text.startsWith("[IMG 1: picture linked"))?.url ?? null;
+  // Сообщение написано самим пользователем (без страниц, только текст, скриншот или ссылка на картинку):
+  // его данные заменяют старые у уже сохранённого места.
+  const fromUser = imgs.length === 0 && !sources.some((s) => s.ok && s.text && !s.text.startsWith("[IMG 1: picture linked"));
   const geocoded = await mapLimit(places, 4, geocode);
   const items: PlaceDraft[] = geocoded.map((g) => {
     const dup = findDuplicate(g, existing);
     // Дубликат не станет второй точкой: если в новом источнике есть то, чего не хватает, место обновится.
-    const updates = dup ? mergePatch(dup, g).updates : [];
-    return { ...g, source_url: sourceUrl, duplicate_of: dup?.id ?? null, updates, selected: !dup || updates.length > 0 };
+    const updates = dup ? mergePatch(dup, g, { fromUser }).updates : [];
+    return { ...g, from_user: fromUser, source_url: sourceUrl, duplicate_of: dup?.id ?? null, updates, selected: !dup || updates.length > 0 };
   });
 
   // Старые черновики не храним дольше недели.
@@ -229,7 +232,7 @@ async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
   for (const p of items.filter((x) => x.selected && x.duplicate_of)) {
     const e = existing.find((x) => x.id === p.duplicate_of);
     if (!e) continue;
-    const { patch } = mergePatch(e, p);
+    const { patch } = mergePatch(e, p, { fromUser: Boolean(p.from_user) });
     if (!Object.keys(patch).length) continue;
     const { error } = await db.from("places").update({ ...patch, updated_at: new Date().toISOString() }).eq("id", e.id);
     if (!error) updated++;

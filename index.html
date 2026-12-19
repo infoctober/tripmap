@@ -264,9 +264,9 @@ function openLink(url) { if (tg?.openLink) tg.openLink(url); else window.open(ur
 
 function showCard(p) {
   const c = catOf(p);
-  const nav = hasPoint(p)
-    ? `https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}`
-    : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([p.name, p.city].filter(Boolean).join(", "))}`;
+  // Поиск по названию открывает карточку заведения в Google Maps (рейтинг, фото, часы работы).
+  const gmaps = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([p.name, p.address || p.city, p.country].filter(Boolean).join(", "))}`;
+  const route = hasPoint(p) ? `https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lon}` : gmaps;
   const src = typeof p.source_url === "string" && /^https?:\/\//.test(p.source_url) ? p.source_url : null;
   fill($("sheetBody"), 
     el("h2", {}, `${c.emoji} ${p.name}`),
@@ -279,7 +279,8 @@ function showCard(p) {
     el("div", { class: "actions" },
       el("button", { class: "btn primary", onclick: () => setStatus(p, p.status === "visited" ? "want" : "visited") },
         p.status === "visited" ? "↩︎ Ещё хотим" : "✔︎ Были"),
-      el("button", { class: "btn", onclick: () => openLink(nav) }, "🧭 Маршрут"),
+      el("button", { class: "btn", onclick: () => openLink(gmaps) }, "🗺 Google Maps"),
+      el("button", { class: "btn", onclick: () => openLink(route) }, "🧭 Маршрут"),
       el("button", { class: "btn", onclick: () => showEdit(p) }, "✏️ Изменить"),
       hasPoint(p) ? null : el("button", { class: "btn", onclick: () => findOne(p) }, "🔎 Найти точку"),
       el("button", { class: "btn", onclick: () => startMove(p) }, hasPoint(p) ? "📍 Переставить" : "📍 Поставить точку"),

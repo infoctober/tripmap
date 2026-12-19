@@ -130,7 +130,25 @@ const API_URL = "https://pckqvlgplzazruequgcp.supabase.co/functions/v1/api";
   } catch {}
 })();
 
-const COLORS = { market: "#e8f5e9", food: "#fff3e0", coffee: "#efebe9", bar: "#fce4ec", sight: "#e3f2fd", shop: "#f3e5f5", other: "#eeeeee" };
+const COLORS = {
+  market: "#e8f5e9", architecture: "#e0e0e0", museum: "#ede7f6", sight: "#e3f2fd", coffee: "#efebe9", food: "#fff3e0",
+  bar: "#fce4ec", books: "#fff8e1", vintage: "#f1f8e9", souvenirs: "#ffebee", shop: "#f3e5f5", other: "#eeeeee",
+};
+
+// Один город под разными названиями (Wien = Vienna) — одна кнопка в фильтре.
+const CITY_NAMES = {
+  wien: "Вена", vienna: "Вена", vienne: "Вена", вена: "Вена", wieden: "Вена",
+  bratislava: "Братислава", pressburg: "Братислава", pozsony: "Братислава", братислава: "Братислава",
+  budapest: "Будапешт", budapesta: "Будапешт", будапешт: "Будапешт",
+  praha: "Прага", prague: "Прага", prag: "Прага", прага: "Прага",
+  krakow: "Краков", "kraków": "Краков", краков: "Краков",
+};
+function cityOf(p) {
+  const raw = (p.city || "").trim();
+  if (!raw) return "Без города";
+  const key = raw.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  return CITY_NAMES[key] || CITY_NAMES[raw.toLowerCase()] || raw;
+}
 const tg = window.Telegram?.WebApp;
 const state = { places: [], cats: {}, city: "", cat: "", status: "", selected: null, moving: null, listView: false };
 const markers = new Map();
@@ -168,7 +186,7 @@ async function api(action, extra = {}) {
 const catOf = (p) => state.cats[p.category] || state.cats.other || { emoji: "📍", label: "Другое" };
 const hasPoint = (p) => p.lat != null && p.lon != null;
 const visible = () => state.places.filter((p) =>
-  (!state.city || (p.city || "Без города") === state.city) &&
+  (!state.city || cityOf(p) === state.city) &&
   (!state.cat || p.category === state.cat) &&
   (!state.status || p.status === state.status));
 
@@ -215,7 +233,7 @@ function drawMarkers(fit) {
 function chip(label, on, onclick) { return el("button", { class: "chip" + (on ? " on" : ""), onclick }, label); }
 
 function drawFilters() {
-  const cities = [...new Set(state.places.map((p) => p.city || "Без города"))].sort();
+  const cities = [...new Set(state.places.map(cityOf))].sort((a, b) => a.localeCompare(b, "ru"));
   $("cityRow").replaceChildren(
     chip("Все города", !state.city, () => setFilter("city", "")),
     ...cities.map((c) => chip(c, state.city === c, () => setFilter("city", c))),
@@ -241,9 +259,9 @@ function drawList() {
   }
   if (!items.length) { fill($("list"), el("div", { class: "empty" }, "Ничего не подходит под фильтры.")); return; }
   const byCity = {};
-  for (const p of items) (byCity[p.city || "Без города"] ??= []).push(p);
+  for (const p of items) (byCity[cityOf(p)] ??= []).push(p);
   const out = [];
-  for (const city of Object.keys(byCity).sort()) {
+  for (const city of Object.keys(byCity).sort((a, b) => a.localeCompare(b, "ru"))) {
     out.push(el("div", { class: "city-h" }, city));
     for (const p of byCity[city]) {
       out.push(el("button", { class: "item" + (p.status === "visited" ? " visited" : ""), onclick: () => select(p.id, true) },
@@ -280,7 +298,7 @@ function showCard(p) {
   const src = typeof p.source_url === "string" && /^https?:\/\//.test(p.source_url) ? p.source_url : null;
   fill($("sheetBody"), 
     el("h2", {}, `${c.emoji} ${p.name}`),
-    el("div", { class: "meta" }, [c.label, p.city, p.status === "visited" ? "✔︎ были" : "хочу"].filter(Boolean).join(" · ")),
+    el("div", { class: "meta" }, [c.label, p.city ? cityOf(p) : null, p.status === "visited" ? "✔︎ были" : "хочу"].filter(Boolean).join(" · ")),
     photoStrip(p),
     p.description ? el("p", {}, p.description) : null,
     p.info ? el("p", {}, p.info) : null,

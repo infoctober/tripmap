@@ -1,5 +1,5 @@
 // Подробности о местах без Google: своя страница места (подстраница подборки) и Википедия.
-import { distanceM, env, optEnv, type Photo, type PlaceDraft } from "./common.ts";
+import { CATEGORIES, distanceM, env, normCategory, optEnv, type Photo, type PlaceDraft } from "./common.ts";
 import { fetchSource, mapLimit, tagMarkers, type Source } from "./extract.ts";
 
 const MAX_DETAIL_PAGES = 10;
@@ -198,4 +198,50 @@ export async function enrichPlaces(places: PlaceDraft[], sources: Source[]): Pro
     p.info_url = p.info_url ?? w.url;
   });
   return out;
+}
+
+export interface RecatChange {
+  id: string;
+  name: string;
+  from: string;
+  to: string;
+}
+
+/** Заново определяет категории у сохранённых мест. Возвращает только те, где категория меняется. */
+export async function reclassify(
+  places: { id: string; name: string; city: string | null; category: string; description: string | null; info: string | null }[],
+): Promise<RecatChange[]> {
+  const system = `Assign each place exactly one category key. Categories:
+${Object.entries(CATEGORIES).map(([k, c]) => `${k}: ${c.hint}`).join("\n")}
+Pick the most specific one: a brutalist church is architecture, a ceramics shop is souvenirs, a café is coffee.
+Use the name, city and notes. Keep the current category when it already fits.`;
+  const schema = {
+    type: "OBJECT",
+    properties: {
+      places: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: { n: { type: "INTEGER" }, category: { type: "STRING", enum: Object.keys(CATEGORIES) } },
+          required: ["n", "category"],
+        },
+      },
+    },
+    required: ["places"],
+  };
+  const changes: RecatChange[] = [];
+  for (let start = 0; start < places.length; start += 80) {
+    const chunk = places.slice(start, start + 80);
+    const text = chunk.map((p, i) =>
+      `${i + 1}. ${p.name}${p.city ? `, ${p.city}` : ""} [current: ${p.category}]` +
+      [p.description, p.info].filter(Boolean).map((x) => ` — ${String(x).slice(0, 200)}`).join("")
+    ).join("\n");
+    const out = await gemini(system, text, schema);
+    for (const r of out?.places ?? []) {
+      const p = chunk[Number(r?.n) - 1];
+      const to = normCategory(r?.category);
+      if (p && to !== p.category) changes.push({ id: p.id, name: p.name, from: p.category, to });
+    }
+  }
+  return changes;
 }

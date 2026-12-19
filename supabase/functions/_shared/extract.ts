@@ -291,7 +291,9 @@ For each place:
   Examples: "Christkindlmarkt am Rathausplatz" → "Rathausplatz, Wien, Austria"; "Kunstadventmarkt vor der Karlskirche" →
   "Karlskirche, Wien, Austria"; "Café Sperl" → "Gumpendorfer Straße 11, Wien, Austria" if you are sure of the address,
   else "Café Sperl, Wien, Austria".
-- category: one of ${Object.keys(CATEGORIES).join(", ")} (market = Christmas or other markets/fairs).
+- category: exactly one of:
+${Object.entries(CATEGORIES).map(([k, c]) => `  ${k}: ${c.hint}`).join("\n")}
+  Pick the most specific one: a brutalist church is architecture, a ceramics shop is souvenirs, a café is coffee.
 - description: one short sentence in Russian on why it is worth going or what to try, based only on the content. Empty string if nothing useful.
 - hours: opening hours, or for markets and events the dates of this season, if the user message or content states them (e.g. "до 21:00", "15.11–23.12, 10:00–21:00"). Empty if not stated.
 Include only places the content recommends or presents as worth visiting. Skip places it advises against

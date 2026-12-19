@@ -27,14 +27,20 @@ export function allowedUserIds(): Set<number> {
   );
 }
 
-export const CATEGORIES: Record<string, { emoji: string; label: string }> = {
-  market: { emoji: "🎄", label: "Ярмарка" },
-  food: { emoji: "🍲", label: "Еда" },
-  coffee: { emoji: "☕", label: "Кофе и сладкое" },
-  bar: { emoji: "🍷", label: "Бар" },
-  sight: { emoji: "🏛️", label: "Посмотреть" },
-  shop: { emoji: "🛍️", label: "Магазин" },
-  other: { emoji: "📍", label: "Другое" },
+/** Категории в порядке показа на карте. hint — подсказка модели, что сюда относится. */
+export const CATEGORIES: Record<string, { emoji: string; label: string; hint: string }> = {
+  market: { emoji: "🎄", label: "Ярмарка", hint: "Christmas markets, other markets, fairs, flea markets as events" },
+  architecture: { emoji: "🏢", label: "Архитектура", hint: "buildings worth seeing for their architecture: brutalism, modernism, notable churches, housing estates, bridges" },
+  museum: { emoji: "🖼️", label: "Музей", hint: "museums, galleries, exhibitions" },
+  sight: { emoji: "🏛️", label: "Посмотреть", hint: "other sights: squares, parks, viewpoints, monuments, streets, palaces as attractions" },
+  coffee: { emoji: "☕", label: "Кафе", hint: "cafés, coffee houses, bakeries, pastry and dessert shops" },
+  food: { emoji: "🍲", label: "Еда", hint: "restaurants, street food, food halls" },
+  bar: { emoji: "🍷", label: "Бар", hint: "bars, pubs, wine bars, cocktail bars" },
+  books: { emoji: "📚", label: "Книжные", hint: "bookshops, second-hand books, comics, libraries worth visiting" },
+  vintage: { emoji: "🧥", label: "Винтаж", hint: "vintage and second-hand clothing, antiques, thrift stores" },
+  souvenirs: { emoji: "🏺", label: "Сувениры", hint: "souvenirs, ceramics and porcelain, local crafts and designers, handmade goods" },
+  shop: { emoji: "🛍️", label: "Магазин", hint: "any other shop" },
+  other: { emoji: "📍", label: "Другое", hint: "anything else" },
 };
 
 export function normCategory(c: unknown): string {

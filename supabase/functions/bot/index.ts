@@ -8,7 +8,7 @@ import {
   type ImageInput, type Source,
 } from "../_shared/extract.ts";
 import { collectAlbum, downloadImage, imageOf, type ImageRef } from "../_shared/images.ts";
-import { enrichPlaces } from "../_shared/enrich.ts";
+import { enrichPlaces, reclassify, type RecatChange } from "../_shared/enrich.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
@@ -21,6 +21,7 @@ const HELP = `Кидай сюда что угодно про места:
 
 Я найду места и спрошу, какие добавить. Карта открывается кнопкой «Карта» внизу.
 
+/recat — пересмотреть категории мест на карте
 /map — открыть карту
 /fix — найти точки для мест «без точки»
 /id — мой Telegram ID`;
@@ -249,6 +250,35 @@ async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
   });
 }
 
+function recatText(items: any[], header: string): string {
+  const cat = (k: string) => `${CATEGORIES[k]?.emoji ?? "📍"} ${CATEGORIES[k]?.label ?? k}`;
+  const lines = [header];
+  for (const [i, c] of items.entries()) {
+    const l = `${i + 1}. <b>${escapeHtml(c.place_name ?? c.name)}</b>: ${cat(c.from)} → ${cat(c.to)}`;
+    if (lines.join("\n").length + l.length > 3800) {
+      lines.push(`…и ещё ${items.length - i}`);
+      break;
+    }
+    lines.push(l);
+  }
+  return lines.join("\n");
+}
+
+async function applyRecat(draft: any, items: any[], cq: any) {
+  const chosen = items.filter((c) => c.selected);
+  let done = 0;
+  for (const c of chosen) {
+    const { error } = await db.from("places").update({ category: c.to, updated_at: new Date().toISOString() }).eq("id", c.id);
+    if (!error) done++;
+  }
+  await db.from("drafts").update({ state: "done", items }).eq("id", draft.id);
+  await tg("editMessageText", {
+    chat_id: draft.chat_id, message_id: cq.message.message_id, parse_mode: "HTML",
+    text: done ? recatText(chosen, `✅ Категории обновлены: ${done}`) : "Ничего не изменилось.",
+    reply_markup: { inline_keyboard: mapButton(cq.message.chat.type) },
+  });
+}
+
 async function handleCallback(cq: any) {
   const answer = (text?: string) => tg("answerCallbackQuery", { callback_query_id: cq.id, text });
   if (!allowedUserIds().has(cq.from.id)) return answer("Нет доступа");
@@ -262,7 +292,8 @@ async function handleCallback(cq: any) {
 
   switch (action) {
     case "a": // добавить новые и обновить дубликаты, как предложено
-      await saveDraft(draft, items, cq);
+      if (draft.source_url === "recat") await applyRecat(draft, items, cq);
+      else await saveDraft(draft, items, cq);
       return answer("Добавлено");
     case "p": // режим выбора
       await db.from("drafts").update({ state: "picking" }).eq("id", draft.id);
@@ -276,7 +307,8 @@ async function handleCallback(cq: any) {
       return answer();
     }
     case "s":
-      await saveDraft(draft, items, cq);
+      if (draft.source_url === "recat") await applyRecat(draft, items, cq);
+      else await saveDraft(draft, items, cq);
       return answer("Сохранено");
     case "c":
       await db.from("drafts").update({ state: "cancelled" }).eq("id", draft.id);
@@ -340,6 +372,37 @@ async function handleMessage(msg: any) {
         (left.length ? `\nНе нашёл:\n${left.join("\n")}\nИх можно поставить вручную на карте.` : "") +
         (left.length ? `\n\nОтветы геокодеров: ${geoReport() || "нет запросов"}` : ""),
       reply_markup: { inline_keyboard: mapButton(chat.type) },
+    });
+  }
+  if (command === "/recat") {
+    const { data: all, error } = await db.from("places").select("id,name,city,category,description,info");
+    if (error || !all?.length) return tg("sendMessage", { chat_id: chat.id, text: all?.length === 0 ? "На карте пока нет мест." : "Не получилось загрузить места." });
+    const status = await tg("sendMessage", { chat_id: chat.id, text: `🗂 Пересматриваю категории у ${all.length} мест…` });
+    let changes: RecatChange[];
+    try {
+      changes = await reclassify(all);
+    } catch (e) {
+      console.error("recat", e);
+      return tg("editMessageText", { chat_id: chat.id, message_id: status?.message_id, text: "😵 Не получилось, попробуй ещё раз позже." });
+    }
+    if (!changes.length) {
+      return tg("editMessageText", { chat_id: chat.id, message_id: status?.message_id, text: "👍 Все категории и так подходят." });
+    }
+    const items = changes.map((c) => ({ ...c, place_name: c.name, name: `${c.name} → ${CATEGORIES[c.to]?.emoji ?? ""}`, selected: true }));
+    const { data: draft } = await db.from("drafts").insert({
+      chat_id: chat.id, message_id: status?.message_id, user_id: msg.from.id, user_name: userName(msg.from),
+      source_url: "recat", items,
+    }).select("id").single();
+    if (!draft) return tg("editMessageText", { chat_id: chat.id, message_id: status?.message_id, text: "😵 Не получилось сохранить предложение." });
+    return tg("editMessageText", {
+      chat_id: chat.id, message_id: status?.message_id, parse_mode: "HTML",
+      text: recatText(items, `Предлагаю поменять категорию у ${changes.length}:`),
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: `✅ Применить (${changes.length})`, callback_data: `a:${draft.id}` }, { text: "☑️ Выбрать", callback_data: `p:${draft.id}` }],
+          [{ text: "✖️ Отмена", callback_data: `c:${draft.id}` }],
+        ],
+      },
     });
   }
   if (command === "/map") {

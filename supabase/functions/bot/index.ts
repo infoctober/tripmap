@@ -1,6 +1,6 @@
 // Webhook Telegram-бота: принимает текст или ссылки, находит места, предлагает добавить их на карту.
 import {
-  allowedUserIds, CATEGORIES, db, env, escapeHtml, findDuplicate, loadExisting, optEnv, tg,
+  allowedUserIds, CATEGORIES, db, env, escapeHtml, findDuplicate, loadExisting, mergePatch, optEnv, tg, UPDATE_LABELS,
   type PlaceDraft,
 } from "../_shared/common.ts";
 import {
@@ -41,7 +41,9 @@ function mapButton(chatType: string) {
 function placeLine(p: PlaceDraft, i: number, withDescription: boolean): string {
   const cat = CATEGORIES[p.category] ?? CATEGORIES.other;
   const flags = [
-    p.duplicate_of ? "🔁 уже на карте" : "",
+    p.duplicate_of
+      ? (p.updates?.length ? `🔁 уже на карте, добавлю: ${p.updates.map((u) => UPDATE_LABELS[u] ?? u).join(", ")}` : "🔁 уже на карте")
+      : "",
     p.lat == null && serverGeocodingEnabled() ? "⚠️ без точки" : "",
     p.photos?.length ? "🖼" : "",
   ].filter(Boolean).join(", ");
@@ -73,10 +75,10 @@ function draftText(items: PlaceDraft[], header: string): string {
 }
 
 function mainKeyboard(draftId: number, items: PlaceDraft[]) {
-  const n = items.filter((p) => !p.duplicate_of).length;
-  const first = n > 0
-    ? [{ text: `✅ Добавить ${n === items.length ? "все" : "новые"} (${n})`, callback_data: `a:${draftId}` }]
-    : [];
+  const n = items.filter((p) => p.selected && !p.duplicate_of).length;
+  const u = items.filter((p) => p.selected && p.duplicate_of).length;
+  const label = n && u ? `✅ Добавить ${n} и обновить ${u}` : n ? `✅ Добавить ${n === items.length ? "все" : "новые"} (${n})` : `🔄 Обновить (${u})`;
+  const first = n + u > 0 ? [{ text: label, callback_data: `a:${draftId}` }] : [];
   return {
     inline_keyboard: [
       [...first, { text: "☑️ Выбрать", callback_data: `p:${draftId}` }],
@@ -87,7 +89,7 @@ function mainKeyboard(draftId: number, items: PlaceDraft[]) {
 
 function pickKeyboard(draftId: number, items: PlaceDraft[]) {
   const rows = items.slice(0, 40).map((p, i) => {
-    const label = `${p.selected ? "✅" : "⬜"} ${i + 1}. ${p.name}`.slice(0, 40);
+    const label = `${p.selected ? "✅" : "⬜"} ${i + 1}. ${p.duplicate_of ? "🔁 " : ""}${p.name}`.slice(0, 40);
     return [{ text: label, callback_data: `t:${draftId}:${i}` }];
   });
   const n = items.filter((p) => p.selected).length;
@@ -158,7 +160,9 @@ async function processMessage(msg: any, text: string, statusMessageId: number, i
   const geocoded = await mapLimit(places, 4, geocode);
   const items: PlaceDraft[] = geocoded.map((g) => {
     const dup = findDuplicate(g, existing);
-    return { ...g, source_url: sourceUrl, duplicate_of: dup?.id ?? null, selected: !dup };
+    // Дубликат не станет второй точкой: если в новом источнике есть то, чего не хватает, место обновится.
+    const updates = dup ? mergePatch(dup, g).updates : [];
+    return { ...g, source_url: sourceUrl, duplicate_of: dup?.id ?? null, updates, selected: !dup || updates.length > 0 };
   });
 
   // Старые черновики не храним дольше недели.
@@ -191,7 +195,7 @@ function plural(n: number, one: string, few: string, many: string): string {
 }
 
 async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
-  const rows = items.filter((p) => p.selected).map((p) => ({
+  const rows = items.filter((p) => p.selected && !p.duplicate_of).map((p) => ({
     name: p.name,
     city: p.city ?? null,
     country: p.country ?? null,
@@ -219,11 +223,22 @@ async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
     }
     if (error) throw error;
   }
+  // Дубликаты: дописываем недостающее в уже сохранённое место (свежие данные из базы, чтобы не затереть правки).
+  let updated = 0;
+  const existing = await loadExisting();
+  for (const p of items.filter((x) => x.selected && x.duplicate_of)) {
+    const e = existing.find((x) => x.id === p.duplicate_of);
+    if (!e) continue;
+    const { patch } = mergePatch(e, p);
+    if (!Object.keys(patch).length) continue;
+    const { error } = await db.from("places").update({ ...patch, updated_at: new Date().toISOString() }).eq("id", e.id);
+    if (!error) updated++;
+    else console.error("merge update", error);
+  }
   await db.from("drafts").update({ state: "done", items }).eq("id", draft.id);
   const saved = items.filter((p) => p.selected);
-  const text = rows.length
-    ? draftText(saved, `✅ Добавлено на карту: ${rows.length}`)
-    : "Ничего не добавлено.";
+  const head = [rows.length ? `добавлено: ${rows.length}` : "", updated ? `обновлено: ${updated}` : ""].filter(Boolean).join(", ");
+  const text = head ? draftText(saved, `✅ На карте ${head}`) : "Ничего не изменилось.";
   await tg("editMessageText", {
     chat_id: draft.chat_id, message_id: cq.message.message_id, parse_mode: "HTML", text,
     reply_markup: { inline_keyboard: mapButton(cq.message.chat.type) },
@@ -243,8 +258,7 @@ async function handleCallback(cq: any) {
   const messageId = cq.message.message_id;
 
   switch (action) {
-    case "a": // добавить все новые
-      items.forEach((p) => (p.selected = !p.duplicate_of));
+    case "a": // добавить новые и обновить дубликаты, как предложено
       await saveDraft(draft, items, cq);
       return answer("Добавлено");
     case "p": // режим выбора

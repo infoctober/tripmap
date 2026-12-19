@@ -75,3 +75,24 @@ Deno.test("locationFromName strips market words", async () => {
   assertEquals(locationFromName("Christkindlmarkt am Rathausplatz"), "Rathausplatz");
   assertEquals(locationFromName("Café Sperl"), null);
 });
+
+Deno.test("findDuplicate: Wien = Vienna, близкие написания, разные города", async () => {
+  const { findDuplicate } = await import("../supabase/functions/_shared/common.ts");
+  const ex = [{ id: "1", name: "Café Sperl", city: "Wien", lat: null, lon: null }, { id: "2", name: "Café Central", city: "Wien", lat: null, lon: null }];
+  assertEquals(findDuplicate({ name: "Cafe Sperl", city: "Vienna", category: "coffee" }, ex)?.id, "1");
+  assertEquals(findDuplicate({ name: "Café Sperl Wien", city: "Vienna", category: "coffee" }, ex)?.id, "1");
+  assertEquals(findDuplicate({ name: "Café Central", city: "Budapest", category: "coffee" }, ex), undefined);
+});
+
+Deno.test("mergePatch fills only empty fields and appends photos", async () => {
+  const { mergePatch } = await import("../supabase/functions/_shared/common.ts");
+  const e = { id: "1", name: "X", city: "Wien", lat: null, lon: null, description: "моё описание", hours: null, photos: [{ url: "https://a/1.jpg" }] };
+  const { patch, updates } = mergePatch(e, {
+    name: "X", category: "sight", description: "новое", hours: "10–18", lat: 48.2, lon: 16.3,
+    photos: [{ url: "https://a/1.jpg" }, { url: "https://a/2.jpg" }],
+  });
+  assertEquals(updates.sort(), ["hours", "photos", "point"]);
+  assertEquals(patch.description, undefined);
+  assertEquals((patch.photos as any[]).map((p) => p.url), ["https://a/1.jpg", "https://a/2.jpg"]);
+  assertEquals(mergePatch({ ...e, ...patch } as any, { name: "X", category: "sight", hours: "10–18" }).updates, []);
+});

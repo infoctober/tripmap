@@ -66,6 +66,7 @@ export interface PlaceDraft {
   source_url?: string | null;
   selected?: boolean;
   duplicate_of?: string | null;
+  updates?: string[]; // что добавится к уже сохранённому месту (для дубликатов)
 }
 
 export function escapeHtml(s: string): string {
@@ -111,18 +112,40 @@ export interface ExistingPlace {
   city: string | null;
   lat: number | null;
   lon: number | null;
+  address?: string | null;
+  description?: string | null;
+  hours?: string | null;
+  info?: string | null;
+  info_url?: string | null;
+  photos?: Photo[] | null;
+}
+
+/** Одно и то же место в разных языках: Wien = Vienna. */
+const CITY_ALIASES: Record<string, string> = {
+  vienna: "wien", vienne: "wien", viden: "wien", вена: "wien", wiedeń: "wien", wieden: "wien",
+  pressburg: "bratislava", pozsony: "bratislava", братислава: "bratislava",
+  budapesta: "budapest", будапешт: "budapest",
+  prague: "praha", prag: "praha", прага: "praha", krakow: "krakow", kraków: "krakow", краков: "krakow",
+};
+export function normCity(c: string | null | undefined): string {
+  const n = norm(c);
+  return CITY_ALIASES[n] ?? CITY_ALIASES[(c ?? "").trim().toLowerCase()] ?? n;
 }
 
 /** Ищет уже сохранённое место: то же название в том же городе или почти та же точка. */
 export function findDuplicate(p: PlaceDraft, existing: ExistingPlace[]): ExistingPlace | undefined {
   const n = norm(p.name);
-  const c = norm(p.city);
+  const c = normCity(p.city);
   return existing.find((e) => {
-    const sameName = norm(e.name) === n;
-    if (sameName && (!c || !e.city || norm(e.city) === c)) return true;
+    const en = norm(e.name);
+    const ec = normCity(e.city);
+    const sameCity = !c || !ec || ec === c;
+    if (en === n && sameCity) return true;
+    // «Café Sperl» и «Café Sperl Wien», «Wotrubakirche» и «Wotruba-Kirche»
+    const compact = (x: string) => x.replace(/\s+/g, "");
+    if (sameCity && n.length >= 6 && en.length >= 6 && (compact(en).includes(compact(n)) || compact(n).includes(compact(en)))) return true;
     if (p.lat != null && p.lon != null && e.lat != null && e.lon != null) {
       const d = distanceM(p.lat, p.lon, e.lat, e.lon);
-      const en = norm(e.name);
       if (d < 40) return true;
       if (d < 150 && (en.includes(n) || n.includes(en))) return true;
     }
@@ -130,8 +153,42 @@ export function findDuplicate(p: PlaceDraft, existing: ExistingPlace[]): Existin
   });
 }
 
+const EXISTING_FIELDS = "id,name,city,lat,lon,address,description,hours,info,info_url,photos";
+
 export async function loadExisting(): Promise<ExistingPlace[]> {
-  const { data, error } = await db.from("places").select("id,name,city,lat,lon");
+  let { data, error } = await db.from("places").select(EXISTING_FIELDS);
+  if (error) ({ data, error } = await db.from("places").select("id,name,city,lat,lon")); // старая схема без новых колонок
   if (error) throw error;
-  return data ?? [];
+  return (data ?? []) as ExistingPlace[];
+}
+
+export const UPDATE_LABELS: Record<string, string> = {
+  photos: "фото", hours: "часы", info: "подробности", info_url: "ссылку", address: "адрес", description: "описание", point: "точку",
+};
+
+/**
+ * Что можно добавить к уже сохранённому месту, ничего не затирая: заполняются только пустые поля,
+ * новые фото добавляются к старым (не больше 4). Правки, сделанные вручную на карте, не трогаются.
+ */
+export function mergePatch(e: ExistingPlace, p: PlaceDraft): { patch: Record<string, unknown>; updates: string[] } {
+  const patch: Record<string, unknown> = {};
+  const updates: string[] = [];
+  for (const k of ["address", "description", "hours", "info", "info_url"] as const) {
+    if (!e[k] && p[k]) {
+      patch[k] = p[k];
+      updates.push(k);
+    }
+  }
+  if ((e.lat == null || e.lon == null) && p.lat != null && p.lon != null) {
+    patch.lat = p.lat;
+    patch.lon = p.lon;
+    updates.push("point");
+  }
+  const old = Array.isArray(e.photos) ? e.photos : [];
+  const fresh = (p.photos ?? []).filter((ph) => !old.some((o) => o.url === ph.url));
+  if (fresh.length && old.length < 4) {
+    patch.photos = [...old, ...fresh].slice(0, 4);
+    updates.push("photos");
+  }
+  return { patch, updates };
 }

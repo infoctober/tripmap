@@ -84,6 +84,9 @@
   .photos img { width: 100%; height: 160px; object-fit: cover; border-radius: 10px; background: var(--bg2); display: block; }
   .photos figcaption { font-size: 11px; color: var(--hint); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hours { font-size: 13px; color: var(--hint); margin: 4px 0; }
+  .dist { color: var(--accent); font-size: 12px; font-weight: 500; }
+  .me { width: 16px; height: 16px; border-radius: 50%; background: #1a73e8; border: 3px solid #fff; box-shadow: 0 0 0 2px rgba(26,115,232,.35), 0 1px 4px rgba(0,0,0,.4); }
+  #locBtn.on { background: var(--accent); color: var(--accent-text); }
   .thumb { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; flex: none; background: var(--bg2); }
   #geoProgress { position: absolute; left: 12px; bottom: 24px; z-index: 670; display: none; background: var(--bg); color: var(--text);
     padding: 7px 12px; border-radius: 18px; box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 14px; }
@@ -101,6 +104,7 @@
   <div id="list"></div>
   <div id="banner"><span>Тапни по карте, куда поставить</span><button id="cancelMove">Отмена</button></div>
   <div id="fab">
+    <button id="locBtn" title="Где я">📍</button>
     <button id="viewBtn" title="Список">☰</button>
     <button id="reloadBtn" title="Обновить">⟳</button>
   </div>
@@ -258,21 +262,28 @@ function drawList() {
     return;
   }
   if (!items.length) { fill($("list"), el("div", { class: "empty" }, "Ничего не подходит под фильтры.")); return; }
-  const byCity = {};
-  for (const p of items) (byCity[cityOf(p)] ??= []).push(p);
+  const row = (p) => el("button", { class: "item" + (p.status === "visited" ? " visited" : ""), onclick: () => select(p.id, true) },
+    photosOf(p).length
+      ? (() => { const t = el("img", { class: "thumb", alt: "", loading: "lazy", referrerpolicy: "no-referrer" }); t.onerror = () => t.replaceWith(el("span", { class: "e" }, catOf(p).emoji)); t.src = photosOf(p)[0].url; return t; })()
+      : el("span", { class: "e" }, catOf(p).emoji),
+    el("span", {},
+      el("div", { class: "n" }, p.name),
+      distanceTo(p) != null ? el("div", { class: "dist" }, fmtDist(distanceTo(p))) : null,
+      p.description ? el("div", { class: "d" }, p.description) : null,
+      hasPoint(p) ? null : el("div", { class: "warn" }, "⚠️ без точки — открой и поставь"),
+    ));
   const out = [];
-  for (const city of Object.keys(byCity).sort((a, b) => a.localeCompare(b, "ru"))) {
-    out.push(el("div", { class: "city-h" }, city));
-    for (const p of byCity[city]) {
-      out.push(el("button", { class: "item" + (p.status === "visited" ? " visited" : ""), onclick: () => select(p.id, true) },
-        photosOf(p).length
-          ? (() => { const t = el("img", { class: "thumb", alt: "", loading: "lazy", referrerpolicy: "no-referrer" }); t.onerror = () => t.replaceWith(el("span", { class: "e" }, catOf(p).emoji)); t.src = photosOf(p)[0].url; return t; })()
-          : el("span", { class: "e" }, catOf(p).emoji),
-        el("span", {},
-          el("div", { class: "n" }, p.name),
-          p.description ? el("div", { class: "d" }, p.description) : null,
-          hasPoint(p) ? null : el("div", { class: "warn" }, "⚠️ без точки — открой и поставь"),
-        )));
+  if (me) {
+    // Знаем, где вы: ближайшие сверху, без деления на города.
+    out.push(el("div", { class: "city-h" }, "Рядом с вами"));
+    const sorted = [...items].sort((a, b) => (distanceTo(a) ?? Infinity) - (distanceTo(b) ?? Infinity));
+    for (const p of sorted) out.push(row(p));
+  } else {
+    const byCity = {};
+    for (const p of items) (byCity[cityOf(p)] ??= []).push(p);
+    for (const city of Object.keys(byCity).sort((a, b) => a.localeCompare(b, "ru"))) {
+      out.push(el("div", { class: "city-h" }, city));
+      for (const p of byCity[city]) out.push(row(p));
     }
   }
   fill($("list"), ...out);
@@ -298,7 +309,7 @@ function showCard(p) {
   const src = typeof p.source_url === "string" && /^https?:\/\//.test(p.source_url) ? p.source_url : null;
   fill($("sheetBody"), 
     el("h2", {}, `${c.emoji} ${p.name}`),
-    el("div", { class: "meta" }, [c.label, p.city ? cityOf(p) : null, p.status === "visited" ? "✔︎ были" : "хочу"].filter(Boolean).join(" · ")),
+    el("div", { class: "meta" }, [c.label, p.city ? cityOf(p) : null, distanceTo(p) != null ? `${fmtDist(distanceTo(p))} от вас` : null, p.status === "visited" ? "✔︎ были" : "хочу"].filter(Boolean).join(" · ")),
     photoStrip(p),
     p.description ? el("p", {}, p.description) : null,
     p.info ? el("p", {}, p.info) : null,
@@ -558,6 +569,74 @@ async function findOne(p) {
     toast("Точка найдена");
   } catch (e) { toast(e.message); }
 }
+
+// ---------- «Где я» ----------
+// Местоположение берётся один раз по нажатию кнопки, только на этом телефоне: никуда не отправляется и не сохраняется.
+let me = null, meMarker = null, meCircle = null;
+
+function distanceTo(p) {
+  return me && hasPoint(p) ? distM(me, { lat: p.lat, lon: p.lon }) : null;
+}
+function fmtDist(m) {
+  return m < 1000 ? `${Math.round(m / 10) * 10} м` : `${(m / 1000).toFixed(m < 10000 ? 1 : 0).replace(".", ",")} км`;
+}
+
+function getLocation() {
+  return new Promise((resolve, reject) => {
+    const lm = tg?.LocationManager;
+    if (lm && tg.isVersionAtLeast?.("8.0")) {
+      const ask = () => {
+        if (!lm.isLocationAvailable) return browserLocation().then(resolve, reject);
+        lm.getLocation((d) => {
+          if (d) resolve({ lat: d.latitude, lon: d.longitude, acc: d.horizontal_accuracy || 0 });
+          else reject(Object.assign(new Error("denied"), { settings: lm.isAccessRequested && !lm.isAccessGranted }));
+        });
+      };
+      lm.isInited ? ask() : lm.init(ask);
+      return;
+    }
+    browserLocation().then(resolve, reject);
+  });
+}
+function browserLocation() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error("unavailable"));
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy || 0 }),
+      (e) => reject(new Error(e.code === 1 ? "denied" : "unavailable")),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 },
+    );
+  });
+}
+
+async function locate() {
+  const btn = $("locBtn");
+  btn.disabled = true;
+  toast("Определяю, где вы…");
+  try {
+    me = await getLocation();
+    if (!meMarker) {
+      meCircle = L.circle([me.lat, me.lon], { radius: me.acc, color: "#1a73e8", weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
+      meMarker = L.marker([me.lat, me.lon], { icon: L.divIcon({ className: "", iconSize: [22, 22], iconAnchor: [11, 11], html: '<div class="me"></div>' }), interactive: false, zIndexOffset: 1000 }).addTo(map);
+    } else {
+      meMarker.setLatLng([me.lat, me.lon]); meCircle.setLatLng([me.lat, me.lon]).setRadius(me.acc);
+    }
+    btn.classList.add("on");
+    setListView(false);
+    map.setView([me.lat, me.lon], Math.max(map.getZoom(), 15));
+    drawList();
+    if (state.selected) { const p = state.places.find((x) => x.id === state.selected); if (p) showCard(p); }
+    toast("Готово: в списке ближайшие места сверху");
+  } catch (e) {
+    if (e.settings && tg?.LocationManager?.openSettings) {
+      toast("Нет доступа к геолокации — открываю настройки");
+      setTimeout(() => tg.LocationManager.openSettings(), 800);
+    } else toast(e.message === "denied" ? "Нет доступа к геолокации" : "Не получилось определить местоположение");
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("locBtn").onclick = locate;
 
 async function load(fit) {
   try {

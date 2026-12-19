@@ -8,6 +8,7 @@ import {
   type ImageInput, type Source,
 } from "../_shared/extract.ts";
 import { collectAlbum, downloadImage, imageOf, type ImageRef } from "../_shared/images.ts";
+import { enrichPlaces } from "../_shared/enrich.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
@@ -42,6 +43,7 @@ function placeLine(p: PlaceDraft, i: number, withDescription: boolean): string {
   const flags = [
     p.duplicate_of ? "🔁 уже на карте" : "",
     p.lat == null && serverGeocodingEnabled() ? "⚠️ без точки" : "",
+    p.photos?.length ? "🖼" : "",
   ].filter(Boolean).join(", ");
   let line = `${i + 1}. ${cat.emoji} <b>${escapeHtml(p.name)}</b>${p.city ? ` · ${escapeHtml(p.city)}` : ""}`;
   if (flags) line += ` — ${flags}`;
@@ -142,12 +144,14 @@ async function processMessage(msg: any, text: string, statusMessageId: number, i
     return;
   }
 
-  if (serverGeocodingEnabled()) {
-    await tg("editMessageText", {
-      chat_id: chatId, message_id: statusMessageId,
-      text: `🔎 Нашёл ${places.length}, ищу на карте…`,
-    });
-  }
+  await tg("editMessageText", {
+    chat_id: chatId, message_id: statusMessageId,
+    text: `🔎 Нашёл ${places.length}, собираю фото и подробности…`,
+  });
+  places = await enrichPlaces(places, sources).catch((e) => {
+    console.error("enrich", e);
+    return places;
+  });
 
   const existing = await loadExisting();
   const sourceUrl = urls[0] ?? null;
@@ -193,6 +197,10 @@ async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
     country: p.country ?? null,
     address: p.address ?? null,
     geo_query: p.geo_query ?? null,
+    photos: p.photos ?? [],
+    hours: p.hours ?? null,
+    info: p.info ?? null,
+    info_url: p.info_url ?? null,
     category: p.category,
     description: p.description ?? null,
     lat: p.lat ?? null,
@@ -203,9 +211,11 @@ async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
   }));
   if (rows.length) {
     let { error } = await db.from("places").insert(rows);
-    if (error && /geo_query/.test(error.message ?? "")) {
-      // Миграция с колонкой geo_query ещё не применена: сохраняем без неё.
-      ({ error } = await db.from("places").insert(rows.map(({ geo_query: _g, ...r }) => r)));
+    if (error && /geo_query|photos|hours|info/.test(error.message ?? "")) {
+      // Миграции с новыми колонками ещё не применены: сохраняем без них.
+      ({ error } = await db.from("places").insert(
+        rows.map(({ geo_query: _g, photos: _p, hours: _h, info: _i, info_url: _u, ...r }) => r),
+      ));
     }
     if (error) throw error;
   }

@@ -41,12 +41,24 @@ export function normCategory(c: unknown): string {
   return typeof c === "string" && c in CATEGORIES ? c : "other";
 }
 
+export interface Photo {
+  url: string;
+  caption?: string | null;
+  credit_url?: string | null; // страница, откуда фото (для подписи)
+}
+
 export interface PlaceDraft {
   name: string;
   city?: string | null;
   country?: string | null;
   address?: string | null;
   geo_query?: string | null;
+  photo_ids?: string[];
+  detail_link?: string | null;
+  photos?: Photo[];
+  info_url?: string | null; // своя страница места (подстраница подборки, статья в Википедии)
+  info?: string | null; // подробности со страницы места
+  hours?: string | null;
   category: string;
   description?: string | null;
   lat?: number | null;

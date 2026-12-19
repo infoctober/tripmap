@@ -1,4 +1,4 @@
-import { CATEGORIES, distanceM, env, normCategory, optEnv, type PlaceDraft } from "./common.ts";
+import { CATEGORIES, distanceM, env, normCategory, optEnv, type Photo, type PlaceDraft } from "./common.ts";
 
 const UA_BROWSER =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
@@ -26,9 +26,51 @@ export function decodeEntities(s: string): string {
   });
 }
 
-/** Достаёт из HTML читаемый текст: заголовок, мета-описания, JSON-LD и видимый текст. */
-export function htmlToText(html: string): string {
+export interface PageImage {
+  url: string;
+  alt: string;
+}
+export interface PageLink {
+  url: string;
+  text: string;
+}
+export interface ParsedPage {
+  text: string;
+  images: PageImage[];
+  links: PageLink[];
+  ogImage: string | null;
+}
+
+const MAX_IMAGES = 60;
+const MAX_LINKS = 150;
+
+function attr(tag: string, name: string): string | null {
+  const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*("([^"]*)"|'([^']*)')`, "i"));
+  return m ? decodeEntities(m[2] ?? m[3] ?? "") : null;
+}
+
+function absolute(url: string | null, base?: string): string | null {
+  if (!url) return null;
+  try {
+    const u = new URL(url.trim(), base);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+const JUNK_IMAGE = /(logo|icon|avatar|gravatar|sprite|emoji|badge|pixel|spacer|placeholder|blank)\b|\.svg(\?|$)/i;
+
+/**
+ * Разбирает HTML: читаемый текст, где на месте картинок и ссылок стоят метки [IMG n: подпись] и [LINK n],
+ * плюс списки самих картинок и ссылок. По меткам модель понимает, какое фото и какая подстраница относятся к месту.
+ */
+export function parsePage(html: string, baseUrl?: string): ParsedPage {
   const parts: string[] = [];
+  const images: PageImage[] = [];
+  const links: PageLink[] = [];
+  let ogImage: string | null = null;
+
   const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1];
   if (title) parts.push(`TITLE: ${decodeEntities(title).trim()}`);
 
@@ -39,6 +81,9 @@ export function htmlToText(html: string): string {
     if (key && content && /^(og:title|og:description|description|twitter:description|og:site_name)$/.test(key)) {
       parts.push(`${key.toUpperCase()}: ${decodeEntities(content)}`);
     }
+    if (key && content && /^(og:image|og:image:secure_url|twitter:image)$/.test(key) && !ogImage) {
+      ogImage = absolute(decodeEntities(content), baseUrl);
+    }
   }
 
   // JSON-LD часто содержит название, адрес и координаты заведения.
@@ -47,10 +92,37 @@ export function htmlToText(html: string): string {
     if (json) parts.push(`JSON-LD: ${json.slice(0, 4000)}`);
   }
 
-  const body = html
+  let body = html
     .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|svg|template|iframe)[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article)[^>]*>/gi, "\n")
+    .replace(/<(head|script|style|noscript|svg|template|iframe|header|footer|nav)[\s\S]*?<\/\1>/gi, " ");
+
+  // Картинки → метки с подписью (alt). Подписи под фото (figcaption) остаются текстом рядом.
+  body = body.replace(/<img\s[^>]*>/gi, (tag) => {
+    if (images.length >= MAX_IMAGES) return " ";
+    const srcset = attr(tag, "srcset") ?? attr(tag, "data-srcset");
+    const fromSet = srcset?.split(",").map((x) => x.trim().split(/\s+/)[0]).filter(Boolean).pop() ?? null;
+    const url = absolute(attr(tag, "data-src") ?? attr(tag, "data-lazy-src") ?? attr(tag, "src") ?? fromSet, baseUrl);
+    const width = Number(attr(tag, "width") ?? 0);
+    if (!url || url.startsWith("data:") || JUNK_IMAGE.test(url) || (width > 0 && width < 150)) return " ";
+    const alt = (attr(tag, "alt") ?? attr(tag, "title") ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    images.push({ url, alt });
+    return ` [IMG ${images.length}${alt ? `: ${alt}` : ""}] `;
+  });
+
+  // Ссылки → «текст [LINK n]», чтобы модель могла указать подстраницу места.
+  body = body.replace(/<a\s([^>]*)>([\s\S]*?)<\/a>/gi, (_m, attrs: string, inner: string) => {
+    const url = absolute(attr(" " + attrs, "href"), baseUrl);
+    if (!url || links.length >= MAX_LINKS || (baseUrl && url.split("#")[0] === baseUrl.split("#")[0])) return inner;
+    const label = inner.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (label.length < 2 && !/\[IMG \d+/.test(inner)) return inner;
+    links.push({ url, text: decodeEntities(label).slice(0, 120) });
+    // Ссылки на карты часто содержат координаты: их адрес показываем модели целиком.
+    const mapUrl = /(google\.[a-z.]+\/maps|maps\.google|goo\.gl\/maps|maps\.app\.goo\.gl|openstreetmap\.org|mapy\.cz)/i.test(url) ? ` (map: ${url.slice(0, 200)})` : "";
+    return `${inner} [LINK ${links.length}]${mapUrl}`;
+  });
+
+  body = body
+    .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article|\/figure|\/figcaption)[^>]*>/gi, "\n")
     .replace(/<[^>]+>/g, " ");
   const text = decodeEntities(body)
     .replace(/[ \t\f\v\u00a0]+/g, " ")
@@ -58,7 +130,12 @@ export function htmlToText(html: string): string {
     .replace(/\n{2,}/g, "\n")
     .trim();
   parts.push(text);
-  return parts.join("\n").slice(0, MAX_SOURCE_CHARS);
+  return { text: parts.join("\n").slice(0, MAX_SOURCE_CHARS), images, links, ogImage };
+}
+
+/** Только текст страницы (для совместимости). */
+export function htmlToText(html: string): string {
+  return parsePage(html).text;
 }
 
 export interface Source {
@@ -66,6 +143,9 @@ export interface Source {
   text: string;
   ok: boolean;
   note?: string;
+  images?: PageImage[];
+  links?: PageLink[];
+  ogImage?: string | null;
 }
 
 const MAX_BODY_BYTES = 2_000_000;
@@ -173,11 +253,17 @@ export async function fetchSource(url: string): Promise<Source> {
       return { url, text: "", ok: false, note: `не страница (${type.split(";")[0] || "неизвестный тип"})` };
     }
     const html = await readLimited(res);
-    const text = /html|xml/.test(type) ? htmlToText(html) : html.slice(0, MAX_SOURCE_CHARS);
+    const page = /html|xml/.test(type)
+      ? parsePage(html, res.finalUrl)
+      : { text: html.slice(0, MAX_SOURCE_CHARS), images: [], links: [], ogImage: null };
+    const text = page.text;
     const thin = text.replace(/\s+/g, " ").length < 200;
     return {
       url,
       text,
+      images: page.images,
+      links: page.links,
+      ogImage: page.ogImage,
       ok: !thin,
       note: thin ? "страница почти пустая (возможно, закрыта для роботов)" : undefined,
     };
@@ -208,6 +294,9 @@ Content may include screenshots (social media posts, stories, guides). Read all 
 location pins (📍), addresses, signs. Use the image itself only to read names that are visible or to identify a clearly
 recognizable landmark; never guess a venue from the look of an interior. If a screenshot shows no identifiable place, skip it.
 Ignore app interface text (buttons, "Add comment", like counts, usernames of posters).
+Pages are shown as text where pictures are marked [IMG s:n: alt text] (a caption may follow) and links as "text [LINK s:n]".
+- photo_ids: up to 3 picture ids ("s:n") that clearly show this place, judged by alt text, caption or the heading they sit under. Empty if unsure.
+- detail_link: the id ("s:n") of a link to this place's own page on the same site (a review, an object page, "read more"). Not booking, maps or social media links. Empty if none.
 If the content is a single venue's own website, return that venue.
 The TRIP HINT only helps to tell which city a place is in. Never take places from the TRIP HINT or from your own knowledge:
 every place must be named in the user message, a screenshot or the content. If they name none, return an empty list.
@@ -226,6 +315,8 @@ const RESPONSE_SCHEMA = {
           country: { type: "STRING" },
           address: { type: "STRING" },
           geo_query: { type: "STRING" },
+          photo_ids: { type: "ARRAY", items: { type: "STRING" } },
+          detail_link: { type: "STRING" },
           category: { type: "STRING", enum: Object.keys(CATEGORIES) },
           description: { type: "STRING" },
         },
@@ -258,6 +349,8 @@ export function parsePlacesJson(raw: string): PlaceDraft[] {
       country: clean(p.country),
       address: clean(p.address),
       geo_query: clean(p.geo_query),
+      photo_ids: Array.isArray(p.photo_ids) ? p.photo_ids.filter((x: unknown) => typeof x === "string").slice(0, 3) : [],
+      detail_link: clean(p.detail_link),
       category: normCategory(p.category),
       description: clean(p.description),
     }));
@@ -276,13 +369,13 @@ export async function extractPlaces(messageText: string, sources: Source[], imag
   if (hint) blocks.push(`TRIP HINT: ${hint}`);
   blocks.push(`USER MESSAGE:\n${messageText.slice(0, 4000) || "(no text)"}`);
   if (images.length) blocks.push(`ATTACHED SCREENSHOTS: ${images.length}`);
-  for (const s of sources) {
-    if (!s.text) continue;
-    const t = s.text.slice(0, Math.max(0, budget));
+  sources.forEach((s, si) => {
+    if (!s.text || budget <= 0) return;
+    const tagged = tagMarkers(s.text, si + 1);
+    const t = tagged.slice(0, Math.max(0, budget));
     budget -= t.length;
     blocks.push(`CONTENT FROM ${s.url}:\n${t}`);
-    if (budget <= 0) break;
-  }
+  });
 
   const model = optEnv("GEMINI_MODEL") ?? "gemini-3.5-flash";
   const res = await fetch(
@@ -316,7 +409,31 @@ export async function extractPlaces(messageText: string, sources: Source[], imag
   const text = (json.candidates?.[0]?.content?.parts ?? [])
     .map((p: { text?: string }) => p.text ?? "")
     .join("");
-  return parsePlacesJson(text);
+  return parsePlacesJson(text).map((p) => resolveAssets(p, sources));
+}
+
+/** Метки [IMG n] и [LINK n] получают номер источника: [IMG 2:5]. */
+export function tagMarkers(text: string, sourceNo: number | string): string {
+  return text.replace(/\[(IMG|LINK) (\d+)/g, (_m, kind, n) => `[${kind} ${sourceNo}:${n}`);
+}
+
+/** Превращает id картинок и подстраницы из ответа модели в настоящие адреса. */
+export function resolveAssets(p: PlaceDraft, sources: Source[]): PlaceDraft {
+  const pick = <T>(id: string | null | undefined, list: (s: Source) => T[] | undefined): T | null => {
+    const m = String(id ?? "").match(/^(\d+):(\d+)$/);
+    if (!m) return null;
+    return list(sources[Number(m[1]) - 1] ?? ({} as Source))?.[Number(m[2]) - 1] ?? null;
+  };
+  const photos: Photo[] = [];
+  for (const id of p.photo_ids ?? []) {
+    const img = pick(id, (s) => s.images);
+    if (img && img.url.startsWith("https://") && !photos.some((x) => x.url === img.url)) {
+      photos.push({ url: img.url, caption: img.alt || null, credit_url: null });
+    }
+  }
+  const link = pick(p.detail_link, (s) => s.links);
+  const { photo_ids: _i, detail_link: _l, ...rest } = p;
+  return { ...rest, photos, info_url: link?.url ?? null };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -462,6 +579,7 @@ export function serverGeocodingEnabled(): boolean {
 /** Ищет координаты: Google Places (если есть ключ); Photon и Nominatim только при SERVER_FREE_GEOCODERS=1.
  * Без этого точки ищет карта на телефоне. Отбрасывает точки дальше 60 км от города. */
 export async function geocode(p: PlaceDraft): Promise<PlaceDraft> {
+  if (p.lat != null && p.lon != null) return p; // координаты уже есть (со страницы места или из Википедии)
   if (!serverGeocodingEnabled()) return { ...p, lat: null, lon: null };
   const where = [p.city, p.country].filter(Boolean).join(", ");
   const freeAllowed = optEnv("SERVER_FREE_GEOCODERS") === "1";

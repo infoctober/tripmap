@@ -32,7 +32,7 @@ Deno.test("parsePlacesJson normalizes output", () => {
     '{"name":"X","city":"Budapest","category":"weird"},{"city":"no name"}]}\n```';
   const ps = parsePlacesJson(raw);
   assertEquals(ps.length, 2);
-  assertEquals(ps[0], { name: "Demel", city: "Wien", country: null, address: null, geo_query: null, category: "coffee", description: null });
+  assertEquals(ps[0], { name: "Demel", city: "Wien", country: null, address: null, geo_query: null, photo_ids: [], detail_link: null, category: "coffee", description: null });
   assertEquals(ps[1].category, "other");
 });
 

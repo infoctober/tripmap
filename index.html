@@ -77,6 +77,14 @@
   #fab { position: absolute; right: 12px; bottom: 24px; z-index: 660; display: flex; flex-direction: column; gap: 8px; }
   #fab button { width: 44px; height: 44px; border-radius: 50%; background: var(--bg); box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 19px; }
   body.sheet-open #fab { display: none; }
+  .photos { display: flex; gap: 6px; overflow-x: auto; scroll-snap-type: x mandatory; margin: 8px 0 4px; scrollbar-width: none; }
+  .photos::-webkit-scrollbar { display: none; }
+  .photos figure { flex: none; width: 72%; max-width: 300px; margin: 0; scroll-snap-align: start; }
+  .photos figure:only-child { width: 100%; max-width: none; }
+  .photos img { width: 100%; height: 160px; object-fit: cover; border-radius: 10px; background: var(--bg2); display: block; }
+  .photos figcaption { font-size: 11px; color: var(--hint); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hours { font-size: 13px; color: var(--hint); margin: 4px 0; }
+  .thumb { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; flex: none; background: var(--bg2); }
   #geoProgress { position: absolute; left: 12px; bottom: 24px; z-index: 670; display: none; background: var(--bg); color: var(--text);
     padding: 7px 12px; border-radius: 18px; box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 14px; }
   body.sheet-open #geoProgress { display: none !important; }
@@ -239,7 +247,9 @@ function drawList() {
     out.push(el("div", { class: "city-h" }, city));
     for (const p of byCity[city]) {
       out.push(el("button", { class: "item" + (p.status === "visited" ? " visited" : ""), onclick: () => select(p.id, true) },
-        el("span", { class: "e" }, catOf(p).emoji),
+        photosOf(p).length
+          ? (() => { const t = el("img", { class: "thumb", alt: "", loading: "lazy", referrerpolicy: "no-referrer" }); t.onerror = () => t.replaceWith(el("span", { class: "e" }, catOf(p).emoji)); t.src = photosOf(p)[0].url; return t; })()
+          : el("span", { class: "e" }, catOf(p).emoji),
         el("span", {},
           el("div", { class: "n" }, p.name),
           p.description ? el("div", { class: "d" }, p.description) : null,
@@ -271,10 +281,16 @@ function showCard(p) {
   fill($("sheetBody"), 
     el("h2", {}, `${c.emoji} ${p.name}`),
     el("div", { class: "meta" }, [c.label, p.city, p.status === "visited" ? "✔︎ были" : "хочу"].filter(Boolean).join(" · ")),
+    photoStrip(p),
     p.description ? el("p", {}, p.description) : null,
+    p.info ? el("p", {}, p.info) : null,
+    p.hours ? el("p", { class: "hours" }, `🕒 ${p.hours}`) : null,
     p.address ? el("p", { class: "meta" }, p.address) : null,
     hasPoint(p) ? null : el("p", { class: "warn" }, "⚠️ Точки пока нет. «Найти точку» поищет её ещё раз, «Поставить точку» — вручную."),
     src ? el("p", {}, "Откуда: ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); openLink(src); } }, shortUrl(src))) : null,
+    httpsUrl(p.info_url) && p.info_url !== src
+      ? el("p", {}, "Подробнее: ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); openLink(p.info_url); } }, shortUrl(p.info_url)))
+      : null,
     p.added_by_name ? el("div", { class: "meta" }, `Добавил(а): ${p.added_by_name}`) : null,
     el("div", { class: "actions" },
       el("button", { class: "btn primary", onclick: () => setStatus(p, p.status === "visited" ? "want" : "visited") },
@@ -288,6 +304,24 @@ function showCard(p) {
     ),
   );
   openSheet();
+}
+
+const httpsUrl = (u) => (typeof u === "string" && u.startsWith("https://") ? u : null);
+const photosOf = (p) => (Array.isArray(p.photos) ? p.photos.filter((ph) => httpsUrl(ph?.url)) : []);
+
+function photoStrip(p) {
+  const list = photosOf(p);
+  if (!list.length) return null;
+  const figs = list.map((ph) => {
+    const img = el("img", { alt: ph.caption || p.name, loading: "lazy", referrerpolicy: "no-referrer" });
+    img.onerror = () => img.closest("figure")?.remove(); // сайт не разрешил показать картинку
+    img.src = ph.url;
+    const from = httpsUrl(ph.credit_url) || ph.url;
+    let host = ""; try { host = new URL(from).hostname.replace(/^www\./, ""); } catch {}
+    const cap = el("figcaption", {}, ph.caption ? `${ph.caption} · ` : "", el("a", { href: "#", onclick: (e) => { e.preventDefault(); openLink(from); } }, host || "источник"));
+    return el("figure", {}, img, cap);
+  });
+  return el("div", { class: "photos" }, figs);
 }
 
 function shortUrl(u) { try { const x = new URL(u); return x.hostname.replace(/^www\./, "") + (x.pathname.length > 1 ? x.pathname.slice(0, 30) + (x.pathname.length > 30 ? "…" : "") : ""); } catch { return u; } }

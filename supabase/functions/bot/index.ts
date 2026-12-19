@@ -3,7 +3,11 @@ import {
   allowedUserIds, CATEGORIES, db, env, escapeHtml, findDuplicate, loadExisting, optEnv, tg,
   type PlaceDraft,
 } from "../_shared/common.ts";
-import { extractPlaces, fetchSource, findUrls, geocode, type Source } from "../_shared/extract.ts";
+import {
+  extractPlaces, fetchSource, findUrls, geocode, geoReport, mapLimit, resetGeoStats, serverGeocodingEnabled,
+  type ImageInput, type Source,
+} from "../_shared/extract.ts";
+import { collectAlbum, downloadImage, imageOf, type ImageRef } from "../_shared/images.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
@@ -11,11 +15,13 @@ const HELP = `Кидай сюда что угодно про места:
 • текст: «Вена, Café Sperl — штрудель; Demel»
 • ссылку на сайт заведения
 • ссылку на статью или подборку
+• скриншот или несколько сразу (сторис, пост, страница гида)
 • TikTok: возьму подпись к ролику, само видео не смотрю
 
 Я найду места и спрошу, какие добавить. Карта открывается кнопкой «Карта» внизу.
 
 /map — открыть карту
+/fix — найти точки для мест «без точки»
 /id — мой Telegram ID`;
 
 function userName(u: any): string {
@@ -35,7 +41,7 @@ function placeLine(p: PlaceDraft, i: number, withDescription: boolean): string {
   const cat = CATEGORIES[p.category] ?? CATEGORIES.other;
   const flags = [
     p.duplicate_of ? "🔁 уже на карте" : "",
-    p.lat == null ? "⚠️ без точки" : "",
+    p.lat == null && serverGeocodingEnabled() ? "⚠️ без точки" : "",
   ].filter(Boolean).join(", ");
   let line = `${i + 1}. ${cat.emoji} <b>${escapeHtml(p.name)}</b>${p.city ? ` · ${escapeHtml(p.city)}` : ""}`;
   if (flags) line += ` — ${flags}`;
@@ -57,7 +63,9 @@ function draftText(items: PlaceDraft[], header: string): string {
     len += l.length + 1;
   }
   if (items.some((p) => p.lat == null)) {
-    lines.push("\n⚠️ Места без точки сохранятся в списке, точку можно поставить на карте.");
+    lines.push(serverGeocodingEnabled()
+      ? "\n⚠️ Места без точки сохранятся в списке, точку можно поставить на карте."
+      : "\n📍 Точки найдёт карта, когда ты её откроешь. Что не найдёт, можно поставить вручную.");
   }
   return lines.join("\n");
 }
@@ -97,15 +105,20 @@ function collectUrls(msg: any, text: string): string[] {
   return [...new Set(urls)].slice(0, 5);
 }
 
-async function processMessage(msg: any, text: string, statusMessageId: number) {
+async function processMessage(msg: any, text: string, statusMessageId: number, imageRefs: ImageRef[] = []) {
   const chatId = msg.chat.id;
   const urls = collectUrls(msg, text);
-  const sources: Source[] = await Promise.all(urls.map(fetchSource));
+  const [sources, images] = await Promise.all([
+    Promise.all(urls.map(fetchSource)),
+    Promise.all(imageRefs.slice(0, 10).map((r) => downloadImage(r).catch(() => null))),
+  ]);
+  const imgs = images.filter((i): i is ImageInput => i !== null);
   const notes = sources.filter((s) => s.note).map((s) => `• ${escapeHtml(s.url)}: ${s.note}`);
+  if (imgs.length < imageRefs.length) notes.push(`• не удалось загрузить картинок: ${imageRefs.length - imgs.length}`);
 
   let places: PlaceDraft[];
   try {
-    places = await extractPlaces(text, sources);
+    places = await extractPlaces(text, sources, imgs);
   } catch (e) {
     console.error(e);
     await tg("editMessageText", {
@@ -116,7 +129,9 @@ async function processMessage(msg: any, text: string, statusMessageId: number) {
   }
 
   if (!places.length) {
-    const tips = sources.some((s) => !s.ok)
+    const tips = imgs.length
+      ? "\n\nНа картинке не видно названия. Допиши его текстом, например «Будапешт, Párisi Udvar»."
+      : sources.some((s) => !s.ok)
       ? "\n\nСкопируй сюда текст страницы или напиши название и город."
       : "";
     await tg("editMessageText", {
@@ -127,19 +142,20 @@ async function processMessage(msg: any, text: string, statusMessageId: number) {
     return;
   }
 
-  await tg("editMessageText", {
-    chat_id: chatId, message_id: statusMessageId,
-    text: `🔎 Нашёл ${places.length}, ищу на карте…`,
-  });
+  if (serverGeocodingEnabled()) {
+    await tg("editMessageText", {
+      chat_id: chatId, message_id: statusMessageId,
+      text: `🔎 Нашёл ${places.length}, ищу на карте…`,
+    });
+  }
 
   const existing = await loadExisting();
   const sourceUrl = urls[0] ?? null;
-  const items: PlaceDraft[] = [];
-  for (const p of places) {
-    const g = await geocode(p);
+  const geocoded = await mapLimit(places, 4, geocode);
+  const items: PlaceDraft[] = geocoded.map((g) => {
     const dup = findDuplicate(g, existing);
-    items.push({ ...g, source_url: sourceUrl, duplicate_of: dup?.id ?? null, selected: !dup });
-  }
+    return { ...g, source_url: sourceUrl, duplicate_of: dup?.id ?? null, selected: !dup };
+  });
 
   // Старые черновики не храним дольше недели.
   await db.from("drafts").delete().lt("created_at", new Date(Date.now() - 7 * 86_400_000).toISOString());
@@ -176,6 +192,7 @@ async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
     city: p.city ?? null,
     country: p.country ?? null,
     address: p.address ?? null,
+    geo_query: p.geo_query ?? null,
     category: p.category,
     description: p.description ?? null,
     lat: p.lat ?? null,
@@ -185,7 +202,11 @@ async function saveDraft(draft: any, items: PlaceDraft[], cq: any) {
     added_by_name: userName(cq.from),
   }));
   if (rows.length) {
-    const { error } = await db.from("places").insert(rows);
+    let { error } = await db.from("places").insert(rows);
+    if (error && /geo_query/.test(error.message ?? "")) {
+      // Миграция с колонкой geo_query ещё не применена: сохраняем без неё.
+      ({ error } = await db.from("places").insert(rows.map(({ geo_query: _g, ...r }) => r)));
+    }
     if (error) throw error;
   }
   await db.from("drafts").update({ state: "done", items }).eq("id", draft.id);
@@ -265,6 +286,35 @@ async function handleMessage(msg: any) {
     }
     return tg("sendMessage", { chat_id: chat.id, text: HELP, reply_markup: { inline_keyboard: mapButton(chat.type) } });
   }
+  if (command === "/fix" && !serverGeocodingEnabled()) {
+    return tg("sendMessage", {
+      chat_id: chat.id,
+      text: "📍 Точки ищет карта: открой её, и она найдёт их для мест «без точки». Что не найдёт, ставится вручную: место → «Поставить точку».",
+      reply_markup: { inline_keyboard: mapButton(chat.type) },
+    });
+  }
+  if (command === "/fix") {
+    const { data: missing } = await db.from("places").select("id,name,city,country,address,category").is("lat", null);
+    if (!missing?.length) return tg("sendMessage", { chat_id: chat.id, text: "Все места уже с точками 👍" });
+    const status = await tg("sendMessage", { chat_id: chat.id, text: `🔎 Ищу точки для ${missing.length}…` });
+    resetGeoStats();
+    const found = await mapLimit(missing, 4, (p: any) => geocode(p));
+    let ok = 0;
+    for (let i = 0; i < missing.length; i++) {
+      const g = found[i];
+      if (g.lat == null || g.lon == null) continue;
+      await db.from("places").update({ lat: g.lat, lon: g.lon, updated_at: new Date().toISOString() }).eq("id", missing[i].id);
+      ok++;
+    }
+    const left = missing.filter((_: any, i: number) => found[i].lat == null).map((p: any) => `• ${p.name}`);
+    return tg("editMessageText", {
+      chat_id: chat.id, message_id: status?.message_id,
+      text: `📍 Нашёл точки: ${ok} из ${missing.length}.` +
+        (left.length ? `\nНе нашёл:\n${left.join("\n")}\nИх можно поставить вручную на карте.` : "") +
+        (left.length ? `\n\nОтветы геокодеров: ${geoReport() || "нет запросов"}` : ""),
+      reply_markup: { inline_keyboard: mapButton(chat.type) },
+    });
+  }
   if (command === "/map") {
     const kb = mapButton(chat.type);
     return tg("sendMessage", {
@@ -274,16 +324,32 @@ async function handleMessage(msg: any) {
     });
   }
 
+  if (command && command !== "/add") {
+    // Неизвестную команду не отправляем в модель, иначе она может выдумать места.
+    if (isPrivate) await tg("sendMessage", { chat_id: chat.id, text: "Не знаю такую команду. /help — что я умею." });
+    return;
+  }
+
   const body = command === "/add" ? text.replace(/^\/add(@\S+)?\s*/i, "") : text;
-  // В группе разбираем только сообщения со ссылкой или командой /add, чтобы не трогать обычную переписку.
-  if (!isPrivate && command !== "/add" && collectUrls(msg, body).length === 0) return;
-  if (!body.trim() && collectUrls(msg, body).length === 0) return;
+  const image = imageOf(msg);
+  // В группе разбираем только ссылки и /add (в том числе подпись /add к фото), чтобы не трогать обычную переписку и фото.
+  if (!isPrivate && command !== "/add" && (image || collectUrls(msg, body).length === 0)) return;
+  if (!image && !body.trim() && collectUrls(msg, body).length === 0) return;
+
+  let imageRefs: ImageRef[] = image ? [image] : [];
+  let fullText = body;
+  if (image && msg.media_group_id) {
+    const album = await collectAlbum(msg, image);
+    if (!album) return; // альбом обработает его первое сообщение
+    imageRefs = album.refs;
+    fullText = album.captions.map((c) => c.replace(/^\/add(@\S+)?\s*/i, "")).join("\n");
+  }
 
   const status = await tg("sendMessage", {
     chat_id: chat.id, text: "🔎 Смотрю…", reply_to_message_id: msg.message_id,
   });
   if (!status) return;
-  await processMessage(msg, body, status.message_id).catch(async (e) => {
+  await processMessage(msg, fullText, status.message_id, imageRefs).catch(async (e) => {
     console.error(e);
     await tg("editMessageText", { chat_id: chat.id, message_id: status.message_id, text: "😵 Что-то сломалось, попробуй ещё раз." });
   });

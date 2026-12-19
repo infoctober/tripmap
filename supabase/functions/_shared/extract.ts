@@ -1,4 +1,4 @@
-import { CATEGORIES, normCategory, optEnv, env, type PlaceDraft } from "./common.ts";
+import { CATEGORIES, distanceM, env, normCategory, optEnv, type PlaceDraft } from "./common.ts";
 
 const UA_BROWSER =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
@@ -195,9 +195,22 @@ For each place:
 - name: as it appears on maps, in the local/original form (e.g. "Café Sperl", "Christkindlmarkt am Rathausplatz").
 - city and country: where it is. Use the trip hint to resolve ambiguity when the content does not say.
 - address: only if the content gives it, else empty string.
+- geo_query: a short query a map geocoder (OpenStreetMap) will find, pointing at the exact spot: the street address if known,
+  otherwise the square, park, street or building where the place is, plus city and country.
+  Examples: "Christkindlmarkt am Rathausplatz" → "Rathausplatz, Wien, Austria"; "Kunstadventmarkt vor der Karlskirche" →
+  "Karlskirche, Wien, Austria"; "Café Sperl" → "Gumpendorfer Straße 11, Wien, Austria" if you are sure of the address,
+  else "Café Sperl, Wien, Austria".
 - category: one of ${Object.keys(CATEGORIES).join(", ")} (market = Christmas or other markets/fairs).
 - description: one short sentence in Russian on why it is worth going or what to try, based only on the content. Empty string if nothing useful.
+Include only places the content recommends or presents as worth visiting. Skip places it advises against
+(e.g. "skip the New York Cafe, go to Párisi Udvar instead" → only Párisi Udvar) and places mentioned only as background.
+Content may include screenshots (social media posts, stories, guides). Read all visible text in them: captions, overlays,
+location pins (📍), addresses, signs. Use the image itself only to read names that are visible or to identify a clearly
+recognizable landmark; never guess a venue from the look of an interior. If a screenshot shows no identifiable place, skip it.
+Ignore app interface text (buttons, "Add comment", like counts, usernames of posters).
 If the content is a single venue's own website, return that venue.
+The TRIP HINT only helps to tell which city a place is in. Never take places from the TRIP HINT or from your own knowledge:
+every place must be named in the user message, a screenshot or the content. If they name none, return an empty list.
 If nothing qualifies, return an empty list.`;
 
 const RESPONSE_SCHEMA = {
@@ -212,6 +225,7 @@ const RESPONSE_SCHEMA = {
           city: { type: "STRING" },
           country: { type: "STRING" },
           address: { type: "STRING" },
+          geo_query: { type: "STRING" },
           category: { type: "STRING", enum: Object.keys(CATEGORIES) },
           description: { type: "STRING" },
         },
@@ -243,18 +257,25 @@ export function parsePlacesJson(raw: string): PlaceDraft[] {
       city: clean(p.city),
       country: clean(p.country),
       address: clean(p.address),
+      geo_query: clean(p.geo_query),
       category: normCategory(p.category),
       description: clean(p.description),
     }));
 }
 
-/** Просит LLM вытащить места из текста сообщения и загруженных страниц. */
-export async function extractPlaces(messageText: string, sources: Source[]): Promise<PlaceDraft[]> {
+export interface ImageInput {
+  mimeType: string;
+  data: string; // base64
+}
+
+/** Просит LLM вытащить места из текста сообщения, загруженных страниц и скриншотов. */
+export async function extractPlaces(messageText: string, sources: Source[], images: ImageInput[] = []): Promise<PlaceDraft[]> {
   const hint = optEnv("TRIP_HINT") ?? "";
   let budget = MAX_TOTAL_CHARS;
   const blocks: string[] = [];
   if (hint) blocks.push(`TRIP HINT: ${hint}`);
-  blocks.push(`USER MESSAGE:\n${messageText.slice(0, 4000)}`);
+  blocks.push(`USER MESSAGE:\n${messageText.slice(0, 4000) || "(no text)"}`);
+  if (images.length) blocks.push(`ATTACHED SCREENSHOTS: ${images.length}`);
   for (const s of sources) {
     if (!s.text) continue;
     const t = s.text.slice(0, Math.max(0, budget));
@@ -271,7 +292,13 @@ export async function extractPlaces(messageText: string, sources: Source[]): Pro
       headers: { "content-type": "application/json", "x-goog-api-key": env("GEMINI_API_KEY") },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents: [{ role: "user", parts: [{ text: blocks.join("\n\n---\n\n") }] }],
+        contents: [{
+          role: "user",
+          parts: [
+            ...images.slice(0, 10).map((im) => ({ inlineData: { mimeType: im.mimeType, data: im.data } })),
+            { text: blocks.join("\n\n---\n\n") },
+          ],
+        }],
         generationConfig: {
           temperature: 0.2,
           responseMimeType: "application/json",
@@ -293,26 +320,84 @@ export async function extractPlaces(messageText: string, sources: Source[]): Pro
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-let lastNominatim = 0;
+type Point = { lat: number; lon: number };
 
-async function nominatim(q: string): Promise<{ lat: number; lon: number } | null> {
-  const wait = lastNominatim + 1100 - Date.now(); // правило Nominatim: не чаще раза в секунду
+/** Что отвечали геокодеры: для диагностики в /fix. */
+const geoStats: Record<string, Record<string, number>> = {};
+function note(service: string, outcome: string) {
+  const s = (geoStats[service] ??= {});
+  s[outcome] = (s[outcome] ?? 0) + 1;
+}
+export function geoReport(): string {
+  return Object.entries(geoStats)
+    .map(([svc, o]) => `${svc}: ${Object.entries(o).map(([k, n]) => `${k}×${n}`).join(", ")}`)
+    .join("; ");
+}
+export function resetGeoStats() {
+  for (const k of Object.keys(geoStats)) delete geoStats[k];
+}
+
+function contactUA(): string {
+  const contact = optEnv("CONTACT_EMAIL");
+  return `trip-map-telegram-bot/1.1${contact ? ` (${contact})` : ""}`;
+}
+
+/** Photon (komoot): бесплатный геокодер по данным OpenStreetMap, хорошо ищет по неточным названиям. */
+async function photon(q: string, near?: Point): Promise<Point | null> {
+  const bias = near ? `&lat=${near.lat}&lon=${near.lon}` : "";
+  const res = await fetch(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(q)}${bias}`, {
+    headers: { "user-agent": contactUA() },
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!res.ok) {
+    console.error("photon", res.status, q);
+    note("photon", `HTTP ${res.status}`);
+    await res.body?.cancel();
+    return null;
+  }
+  const c = (await res.json()).features?.[0]?.geometry?.coordinates;
+  note("photon", Array.isArray(c) ? "найдено" : "пусто");
+  return Array.isArray(c) ? { lon: Number(c[0]), lat: Number(c[1]) } : null;
+}
+
+let lastNominatim = 0;
+let nominatimDown = false; // если Nominatim нас отверг, не тратим на него время до конца запроса
+
+let nominatimQueue: Promise<unknown> = Promise.resolve();
+
+/** Запросы к Nominatim идут строго по одному и не чаще раза в секунду (его правило). */
+function nominatim(q: string): Promise<Point | null> {
+  const run = nominatimQueue.then(() => nominatimNow(q));
+  nominatimQueue = run.catch(() => null);
+  return run;
+}
+
+async function nominatimNow(q: string): Promise<Point | null> {
+  if (nominatimDown) return null;
+  const wait = lastNominatim + 1100 - Date.now();
   if (wait > 0) await sleep(wait);
   lastNominatim = Date.now();
   const contact = optEnv("CONTACT_EMAIL");
   const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${encodeURIComponent(q)}` +
     (contact ? `&email=${encodeURIComponent(contact)}` : "");
   const res = await fetch(url, {
-    headers: { "user-agent": `trip-map-telegram-bot/1.0${contact ? ` (${contact})` : ""}`, "accept-language": "en" },
-    signal: AbortSignal.timeout(10_000),
+    headers: { "user-agent": contactUA(), "accept-language": "en" },
+    signal: AbortSignal.timeout(8_000),
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    console.error("nominatim", res.status, q);
+    note("nominatim", `HTTP ${res.status}`);
+    if (res.status === 403 || res.status === 429) nominatimDown = true;
+    await res.body?.cancel();
+    return null;
+  }
   const arr = await res.json();
+  note("nominatim", Array.isArray(arr) && arr.length ? "найдено" : "пусто");
   if (!Array.isArray(arr) || !arr.length) return null;
   return { lat: Number(arr[0].lat), lon: Number(arr[0].lon) };
 }
 
-async function googlePlaces(q: string, key: string): Promise<{ lat: number; lon: number; address?: string } | null> {
+async function googlePlaces(q: string, key: string): Promise<(Point & { address?: string }) | null> {
   const res = await fetch("https://places.googleapis.com/v1/places:searchText", {
     method: "POST",
     headers: {
@@ -323,32 +408,110 @@ async function googlePlaces(q: string, key: string): Promise<{ lat: number; lon:
     body: JSON.stringify({ textQuery: q, pageSize: 1 }),
     signal: AbortSignal.timeout(10_000),
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    console.error("google places", res.status, q);
+    note("google", `HTTP ${res.status}`);
+    await res.body?.cancel();
+    return null;
+  }
   const p = (await res.json()).places?.[0];
   if (!p?.location) return null;
   return { lat: p.location.latitude, lon: p.location.longitude, address: p.formattedAddress };
 }
 
-/** Ищет координаты. Сначала Google Places (если задан ключ), иначе Nominatim. */
-export async function geocode(p: PlaceDraft): Promise<PlaceDraft> {
-  const where = [p.city, p.country].filter(Boolean).join(", ");
-  const googleKey = optEnv("GOOGLE_MAPS_API_KEY");
+async function safe<T>(f: () => Promise<T | null>, service = "geocoder"): Promise<T | null> {
   try {
-    if (googleKey) {
-      const g = await googlePlaces([p.name, p.address, where].filter(Boolean).join(", "), googleKey);
-      if (g) return { ...p, lat: g.lat, lon: g.lon, address: p.address ?? g.address ?? null };
-    }
-    const queries = [
-      p.address ? [p.address, p.city].filter(Boolean).join(", ") : null,
-      [p.name, where].filter(Boolean).join(", "),
-      p.city ? `${p.name}, ${p.city}` : null,
-    ].filter((q, i, a): q is string => Boolean(q) && a.indexOf(q) === i);
-    for (const q of queries) {
-      const r = await nominatim(q);
-      if (r) return { ...p, ...r };
-    }
+    return await f();
   } catch (e) {
-    console.error("geocode failed", p.name, e);
+    console.error(service, "error", (e as Error).name, (e as Error).message);
+    note(service, `ошибка ${(e as Error).name}`);
+    return null;
+  }
+}
+
+const cityCache = new Map<string, Point | null>();
+
+/** Центр города: для подсказки геокодеру и чтобы отбросить точки в другой стране. */
+async function cityCenter(city: string | null | undefined, country: string | null | undefined): Promise<Point | null> {
+  if (!city) return null;
+  const key = `${city}|${country ?? ""}`.toLowerCase();
+  if (!cityCache.has(key)) {
+    const q = [city, country].filter(Boolean).join(", ");
+    cityCache.set(key, (await safe(() => photon(q), "photon")) ?? (await safe(() => nominatim(q), "nominatim")));
+  }
+  return cityCache.get(key) ?? null;
+}
+
+const MARKET_WORDS =
+  /^(k\s*&\s*k\s+)?(christkindl?markt|weihnachtsmarkt|weihnachtsdorf|weihnachtszauber|adventmarkt|kunstadventmarkt|adventdorf|wintermarkt|vánoční trhy|vianočné trhy|karácsonyi vásár|adventi vásár|jarmark bożonarodzeniowy)\s+/i;
+const PREPOSITIONS = /^(am|an der|auf dem|auf der|im|in der|vor der|vor dem|beim|bei der|na|pri|v|vo|a|az)\s+/i;
+
+/** «Weihnachtsmarkt am Spittelberg» → «Spittelberg»: где стоит ярмарка. */
+export function locationFromName(name: string): string | null {
+  const rest = name.replace(MARKET_WORDS, "");
+  if (rest === name) return null;
+  const loc = rest.replace(PREPOSITIONS, "").trim();
+  return loc.length >= 3 ? loc : null;
+}
+
+/** Можно ли искать точки на сервере. Бесплатные геокодеры не пускают запросы из облака, поэтому по умолчанию только Google. */
+export function serverGeocodingEnabled(): boolean {
+  return Boolean(optEnv("GOOGLE_MAPS_API_KEY")) || optEnv("SERVER_FREE_GEOCODERS") === "1";
+}
+
+/** Ищет координаты: Google Places (если есть ключ); Photon и Nominatim только при SERVER_FREE_GEOCODERS=1.
+ * Без этого точки ищет карта на телефоне. Отбрасывает точки дальше 60 км от города. */
+export async function geocode(p: PlaceDraft): Promise<PlaceDraft> {
+  if (!serverGeocodingEnabled()) return { ...p, lat: null, lon: null };
+  const where = [p.city, p.country].filter(Boolean).join(", ");
+  const freeAllowed = optEnv("SERVER_FREE_GEOCODERS") === "1";
+  const center = freeAllowed ? await cityCenter(p.city, p.country) : null;
+  const plausible = (pt: Point | null) =>
+    pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lon) && (!center || distanceM(pt.lat, pt.lon, center.lat, center.lon) < 60_000)
+      ? pt
+      : null;
+
+  const googleKey = optEnv("GOOGLE_MAPS_API_KEY");
+  if (googleKey) {
+    const g = await safe(() => googlePlaces([p.name, p.address, where].filter(Boolean).join(", "), googleKey));
+    if (plausible(g)) return { ...p, lat: g!.lat, lon: g!.lon, address: p.address ?? g!.address ?? null };
+  }
+
+  if (!freeAllowed) return { ...p, lat: null, lon: null };
+
+  const loc = locationFromName(p.name);
+  const queries = [
+    p.geo_query,
+    p.address ? [p.address, p.city].filter(Boolean).join(", ") : null,
+    [p.name, where].filter(Boolean).join(", "),
+    loc ? [loc, where].filter(Boolean).join(", ") : null,
+  ].filter((q, i, a): q is string => Boolean(q) && a.indexOf(q) === i);
+
+  for (const q of queries) {
+    const raw = await safe(() => photon(q, center ?? undefined), "photon");
+    const pt = plausible(raw);
+    if (raw && !pt) note("photon", "далеко от города");
+    if (pt) return { ...p, ...pt };
+  }
+  for (const q of queries.slice(0, 2)) {
+    const raw = await safe(() => nominatim(q), "nominatim");
+    const pt = plausible(raw);
+    if (raw && !pt) note("nominatim", "далеко от города");
+    if (pt) return { ...p, ...pt };
   }
   return { ...p, lat: null, lon: null };
+}
+
+/** Выполняет f для всех элементов, не больше limit одновременно, сохраняя порядок. */
+export async function mapLimit<T, R>(items: T[], limit: number, f: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await f(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
 }

@@ -46,6 +46,7 @@ export interface PlaceDraft {
   city?: string | null;
   country?: string | null;
   address?: string | null;
+  geo_query?: string | null;
   category: string;
   description?: string | null;
   lat?: number | null;

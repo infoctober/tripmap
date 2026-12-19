@@ -1,0 +1,42 @@
+# Автодеплой: при каждом изменении папки supabase в ветке main
+# GitHub применяет миграции базы и выкладывает функции bot и api в Supabase.
+# Нужны два секрета репозитория (Settings → Secrets and variables → Actions):
+#   SUPABASE_ACCESS_TOKEN — supabase.com → Account → Access Tokens
+#   SUPABASE_DB_PASSWORD  — пароль базы, который задавали при создании проекта
+name: Deploy to Supabase
+
+on:
+  push:
+    branches: [main]
+    paths: ["supabase/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch: {}
+
+concurrency:
+  group: supabase-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      PROJECT_REF: pckqvlgplzazruequgcp
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link project
+        run: supabase link --project-ref "$PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
+
+      - name: Apply database migrations
+        # В новых версиях CLI облачный проект указывается флагом --remote, в старых --linked.
+        run: supabase db push --remote --yes || supabase db push --linked --yes
+
+      - name: Deploy functions
+        run: |
+          supabase functions deploy bot --no-verify-jwt --project-ref "$PROJECT_REF"
+          supabase functions deploy api --no-verify-jwt --project-ref "$PROJECT_REF"

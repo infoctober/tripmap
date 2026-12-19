@@ -32,7 +32,7 @@ Deno.test("parsePlacesJson normalizes output", () => {
     '{"name":"X","city":"Budapest","category":"weird"},{"city":"no name"}]}\n```';
   const ps = parsePlacesJson(raw);
   assertEquals(ps.length, 2);
-  assertEquals(ps[0], { name: "Demel", city: "Wien", country: null, address: null, category: "coffee", description: null });
+  assertEquals(ps[0], { name: "Demel", city: "Wien", country: null, address: null, geo_query: null, category: "coffee", description: null });
   assertEquals(ps[1].category, "other");
 });
 
@@ -65,4 +65,13 @@ Deno.test("isPublicHttpUrl blocks internal addresses", async () => {
     "http://192.168.1.1", "http://[::1]/", "http://2130706433/", "file:///etc/passwd", "http://user:pw@example.com",
     "http://db.internal/", "http://example.com:5432/", "http://router/",
   ]) assert(!isPublicHttpUrl(u), u);
+});
+
+Deno.test("locationFromName strips market words", async () => {
+  const { locationFromName } = await import("../supabase/functions/_shared/extract.ts");
+  assertEquals(locationFromName("Weihnachtsmarkt am Spittelberg"), "Spittelberg");
+  assertEquals(locationFromName("Kunstadventmarkt vor der Karlskirche"), "Karlskirche");
+  assertEquals(locationFromName("K&K Weihnachtsmarkt Schloss Belvedere"), "Schloss Belvedere");
+  assertEquals(locationFromName("Christkindlmarkt am Rathausplatz"), "Rathausplatz");
+  assertEquals(locationFromName("Café Sperl"), null);
 });

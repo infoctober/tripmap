@@ -38,5 +38,5 @@ jobs:
 
       - name: Deploy functions
         run: |
-          supabase functions deploy bot --no-verify-jwt --project-ref "$PROJECT_REF"
-          supabase functions deploy api --no-verify-jwt --project-ref "$PROJECT_REF"
+          supabase functions deploy bot --no-verify-jwt --remote="$PROJECT_REF" --yes
+          supabase functions deploy api --no-verify-jwt --remote="$PROJECT_REF" --yes

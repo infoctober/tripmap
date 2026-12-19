@@ -77,6 +77,9 @@
   #fab { position: absolute; right: 12px; bottom: 24px; z-index: 660; display: flex; flex-direction: column; gap: 8px; }
   #fab button { width: 44px; height: 44px; border-radius: 50%; background: var(--bg); box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 19px; }
   body.sheet-open #fab { display: none; }
+  #geoProgress { position: absolute; left: 12px; bottom: 24px; z-index: 670; display: none; background: var(--bg); color: var(--text);
+    padding: 7px 12px; border-radius: 18px; box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 14px; }
+  body.sheet-open #geoProgress { display: none !important; }
   @media (prefers-reduced-motion: reduce) { #sheet { transition: none; } }
 </style>
 </head>
@@ -95,6 +98,7 @@
   </div>
   <div id="sheet"><button class="close" id="closeSheet">×</button><div id="sheetBody"></div></div>
   <div id="toast"></div>
+  <div id="geoProgress" role="status"></div>
 </div>
 
 <script>
@@ -252,7 +256,7 @@ function showCard(p) {
     el("div", { class: "meta" }, [c.label, p.city, p.status === "visited" ? "✔︎ были" : "хочу"].filter(Boolean).join(" · ")),
     p.description ? el("p", {}, p.description) : null,
     p.address ? el("p", { class: "meta" }, p.address) : null,
-    hasPoint(p) ? null : el("p", { class: "warn" }, "⚠️ Точка не найдена. Нажми «Поставить точку»."),
+    hasPoint(p) ? null : el("p", { class: "warn" }, "⚠️ Точки пока нет. «Найти точку» поищет её ещё раз, «Поставить точку» — вручную."),
     src ? el("p", {}, "Откуда: ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); openLink(src); } }, shortUrl(src))) : null,
     p.added_by_name ? el("div", { class: "meta" }, `Добавил(а): ${p.added_by_name}`) : null,
     el("div", { class: "actions" },
@@ -260,6 +264,7 @@ function showCard(p) {
         p.status === "visited" ? "↩︎ Ещё хотим" : "✔︎ Были"),
       el("button", { class: "btn", onclick: () => openLink(nav) }, "🧭 Маршрут"),
       el("button", { class: "btn", onclick: () => showEdit(p) }, "✏️ Изменить"),
+      hasPoint(p) ? null : el("button", { class: "btn", onclick: () => findOne(p) }, "🔎 Найти точку"),
       el("button", { class: "btn", onclick: () => startMove(p) }, hasPoint(p) ? "📍 Переставить" : "📍 Поставить точку"),
       el("button", { class: "btn danger", onclick: () => remove(p) }, "🗑"),
     ),
@@ -352,11 +357,144 @@ $("reloadBtn").onclick = () => load(false);
 
 function render(fit) { drawFilters(); drawMarkers(fit); drawList(); }
 
+// ---------- поиск точек с телефона ----------
+// Бесплатные геокодеры не пускают запросы из облака, поэтому карта ищет точки сама, из браузера.
+const GEO_FAIL_KEY = "trip-map.geoFail.v1";
+const RETRY_AFTER_MS = 24 * 3600 * 1000;
+const MARKET_WORDS = /^(k\s*&\s*k\s+)?(christkindl?markt|weihnachtsmarkt|weihnachtsdorf|weihnachtszauber|adventmarkt|kunstadventmarkt|adventdorf|wintermarkt|vánoční trhy|vianočné trhy|karácsonyi vásár|adventi vásár|jarmark bożonarodzeniowy)\s+/i;
+const PREPOSITIONS = /^(am|an der|auf dem|auf der|im|in der|vor der|vor dem|beim|bei der|na|pri|v|vo|a|az)\s+/i;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readFails() { try { return JSON.parse(localStorage.getItem(GEO_FAIL_KEY) || "{}"); } catch { return {}; } }
+function writeFails(f) { try { localStorage.setItem(GEO_FAIL_KEY, JSON.stringify(f)); } catch {} }
+
+async function getJson(url) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 9000);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    return r.ok ? await r.json() : null;
+  } catch { return null; } finally { clearTimeout(t); }
+}
+
+async function photon(q, near) {
+  const bias = near ? `&lat=${near.lat}&lon=${near.lon}` : "";
+  const j = await getJson(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(q)}${bias}`);
+  const c = j?.features?.[0]?.geometry?.coordinates;
+  return Array.isArray(c) ? { lat: Number(c[1]), lon: Number(c[0]) } : null;
+}
+
+let nomQueue = Promise.resolve(), lastNom = 0;
+function nominatim(q) { // Nominatim: строго по одному запросу в секунду
+  const run = nomQueue.then(async () => {
+    const wait = lastNom + 1100 - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastNom = Date.now();
+    const a = await getJson(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${encodeURIComponent(q)}`);
+    return Array.isArray(a) && a[0] ? { lat: Number(a[0].lat), lon: Number(a[0].lon) } : null;
+  });
+  nomQueue = run.catch(() => null);
+  return run;
+}
+
+function distM(a, b) {
+  const R = 6371000, rad = (d) => (d * Math.PI) / 180;
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+const centers = new Map();
+async function cityCenter(city, country) {
+  if (!city) return null;
+  const key = `${city}|${country || ""}`.toLowerCase();
+  if (!centers.has(key)) {
+    const q = [city, country].filter(Boolean).join(", ");
+    centers.set(key, photon(q).then((pt) => pt || nominatim(q))); // кешируем сам запрос, чтобы не спрашивать трижды
+  }
+  return await centers.get(key);
+}
+
+function locationFromName(name) {
+  const rest = name.replace(MARKET_WORDS, "");
+  if (rest === name) return null;
+  const loc = rest.replace(PREPOSITIONS, "").trim();
+  return loc.length >= 3 ? loc : null;
+}
+
+async function findPoint(p) {
+  const where = [p.city, p.country].filter(Boolean).join(", ");
+  const center = await cityCenter(p.city, p.country);
+  const ok = (pt) => pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lon) && (!center || distM(pt, center) < 60000) ? pt : null;
+  const loc = locationFromName(p.name);
+  const queries = [
+    p.geo_query,
+    p.address ? [p.address, p.city].filter(Boolean).join(", ") : null,
+    [p.name, where].filter(Boolean).join(", "),
+    loc ? [loc, where].filter(Boolean).join(", ") : null,
+  ].filter((q, i, a) => q && a.indexOf(q) === i);
+  for (const q of queries) { const pt = ok(await photon(q, center)); if (pt) return pt; }
+  for (const q of queries.slice(0, 2)) { const pt = ok(await nominatim(q)); if (pt) return pt; }
+  return null;
+}
+
+async function savePoint(p, pt) {
+  const { place } = await api("move", { id: p.id, lat: pt.lat, lon: pt.lon });
+  replace(place);
+  drawMarkers(false); drawList();
+  return place;
+}
+
+function progress(text) {
+  const box = $("geoProgress");
+  box.textContent = text || "";
+  box.style.display = text ? "block" : "none";
+}
+
+let geoRunning = false;
+async function autoGeocode() {
+  if (geoRunning) return;
+  const fails = readFails(), now = Date.now();
+  const todo = state.places.filter((p) => !hasPoint(p) && !(fails[p.id] && now - fails[p.id] < RETRY_AFTER_MS));
+  if (!todo.length) return;
+  geoRunning = true;
+  let done = 0, found = 0, next = 0;
+  progress(`📍 Ищу точки: 0 из ${todo.length}`);
+  const worker = async () => {
+    while (next < todo.length) {
+      const p = todo[next++];
+      const pt = await findPoint(p).catch(() => null);
+      if (pt) {
+        try { await savePoint(p, pt); found++; delete fails[p.id]; } catch { fails[p.id] = Date.now(); }
+      } else fails[p.id] = Date.now();
+      progress(`📍 Ищу точки: ${++done} из ${todo.length}`);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  writeFails(fails);
+  geoRunning = false;
+  progress("");
+  toast(found === todo.length ? `Нашла все точки: ${found}` : `Нашла точки: ${found} из ${todo.length}. Остальные можно поставить вручную`);
+}
+
+async function findOne(p) {
+  toast("Ищу точку…");
+  const pt = await findPoint(p).catch(() => null);
+  if (!pt) { toast("Не нашла. Поставь точку вручную"); return; }
+  try {
+    const place = await savePoint(p, pt);
+    const f = readFails(); delete f[p.id]; writeFails(f);
+    map.setView([place.lat, place.lon], Math.max(map.getZoom(), 15));
+    select(place.id, false);
+    toast("Точка найдена");
+  } catch (e) { toast(e.message); }
+}
+
 async function load(fit) {
   try {
     const data = await api("list");
     state.places = data.places; state.cats = data.categories;
     render(fit);
+    autoGeocode().then(() => { if (fit) drawMarkers(true); });
     if (state.selected) { const p = state.places.find((x) => x.id === state.selected); p ? showCard(p) : closeSheet(); }
   } catch (e) {
     fill($("list"), el("div", { class: "empty" }, e.message));
